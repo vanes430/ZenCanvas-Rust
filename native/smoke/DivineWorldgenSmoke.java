@@ -4,7 +4,7 @@ import java.nio.ByteOrder;
 import java.util.Random;
 
 /**
- * Parity smoke test for DivineMC-inspired Blood worldgen math exports.
+ * Parity smoke test for DivineMC-inspired Rust worldgen math exports.
  */
 public final class DivineWorldgenSmoke {
 

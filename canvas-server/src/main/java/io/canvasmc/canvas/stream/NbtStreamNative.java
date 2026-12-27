@@ -17,7 +17,7 @@ import java.util.Locale;
 import java.util.Optional;
 
 /**
- * Safe, zero-allocation Panama FFM bridge to the Blood-native NBT flat-slab codec ({@code cs_nbt_*}).
+ * Safe, zero-allocation Panama FFM bridge to the Rust-native NBT flat-slab codec ({@code cs_nbt_*}).
  *
  * <p>Uses heap-backed thread-local scratch segments to avoid contended shared-session counters
  * across chunk worker threads. Every native failure returns {@code null} / {@code -1} so callers
@@ -201,7 +201,7 @@ public final class NbtStreamNative {
             Path p = Path.of(override.trim());
             return Files.isRegularFile(p) ? p.toAbsolutePath() : null;
         }
-        String resource = "/META-INF/canvas-native/" + platform() + "/" + libraryName(platform());
+        String resource = "/native/" + platform() + "/" + libraryName(platform());
         try (InputStream in = NbtStreamNative.class.getResourceAsStream(resource)) {
             if (in == null) {
                 return null;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Publishes a numbered `build-<BUILD_NUMBER>` GitHub Release marked `--latest`
+# Publishes a numbered `build-<BUILD_NUMBER>-Rust` GitHub Release marked `--latest`
 # with categorized changelog notes since the last completed, published `build-*` release.
 # Required env vars: GH_TOKEN, REPO (owner/name), BUILD_NUMBER.
 
@@ -18,8 +18,8 @@ if [ -z "$JAR" ]; then
 fi
 
 JAR_NAME=$(basename "$JAR")
-TAG="26.1.2-build.${BUILD_NUMBER}"
-TITLE="ZenCanvas-Blood 26.1.2 — Build ${BUILD_NUMBER}"
+TAG="26.1.2-build.${BUILD_NUMBER}-Rust"
+TITLE="ZenCanvas-Rust 26.1.2 — Build ${BUILD_NUMBER}"
 SHA=$(git rev-parse --short HEAD)
 BRANCH=$(git branch --show-current)
 

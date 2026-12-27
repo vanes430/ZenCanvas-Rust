@@ -26,7 +26,7 @@
          ((ca.spottedleaf.moonrise.patches.chunk_system.storage.ChunkSystemChunkBuffer)buffer).moonrise$setWriteOnClose(false);
  
 -        final DataOutputStream out = new DataOutputStream(this.version.wrap(buffer));
-+        // Canvas start - B_LINEAR stores raw NBT (bucket Zstd compression happens in Blood)
++        // Canvas start - B_LINEAR stores raw NBT (bucket Zstd compression happens in Rust)
 +        final DataOutputStream out = new DataOutputStream(buffer);
 +        // Canvas end - B_LINEAR raw NBT write path
  
@@ -40,10 +40,10 @@
 -            this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.DSYNC);
 -        } else {
 -            this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-+        // Canvas Blood - B_LINEAR is hardcoded: Java delegates every region operation to Blood.
++        // Canvas Rust - B_LINEAR is hardcoded: Java delegates every region operation to Rust.
 +        // Never fall through to the vanilla Anvil reader on a .b_linear path.
 +        if (!io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()) {
-+            throw new IOException("Blood B_LINEAR native region backend is unavailable: "
++            throw new IOException("Rust B_LINEAR native region backend is unavailable: "
 +                + io.canvasmc.canvas.stream.RegionStreamNative.status());
          }
 -
@@ -150,7 +150,7 @@
 +            if (data == null) {
 +                return null;
 +            }
-+            // Canvas start - B_LINEAR stores raw NBT (Zstd-compressed in the Blood bucket master)
++            // Canvas start - B_LINEAR stores raw NBT (Zstd-compressed in the Rust bucket master)
 +            JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, RegionFileVersion.VERSION_NONE, data.payload().length);
 +            return new DataInputStream(new java.io.ByteArrayInputStream(data.payload()));
 +            // Canvas end - B_LINEAR raw NBT path
@@ -177,7 +177,7 @@
  
      public DataOutputStream getChunkDataOutputStream(final ChunkPos pos) throws IOException {
 -        return new DataOutputStream(this.version.wrap(new RegionFile.ChunkBuffer(pos)));
-+        // Canvas start - B_LINEAR compresses raw NBT in the Blood bucket master
++        // Canvas start - B_LINEAR compresses raw NBT in the Rust bucket master
 +        return new DataOutputStream(new RegionFile.ChunkBuffer(pos));
 +        // Canvas end - B_LINEAR raw NBT path
      }

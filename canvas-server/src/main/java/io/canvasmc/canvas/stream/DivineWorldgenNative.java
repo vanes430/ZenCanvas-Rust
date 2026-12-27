@@ -7,9 +7,10 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.nio.file.Path;
 
 /**
- * Panama FFM bridge for DivineMC-inspired Blood-native worldgen math exports
+ * Panama FFM bridge for DivineMC-inspired Rust-native worldgen math exports
  * in {@code libcanvas_stream.so}.
  */
 public final class DivineWorldgenNative {
@@ -28,11 +29,13 @@ public final class DivineWorldgenNative {
         MethodHandle rtree = null;
         boolean ok = false;
         try {
-            String libPath = System.getProperty("canvas.stream.native.path");
-            if (libPath != null && !libPath.isEmpty()) {
-                System.load(libPath);
+            String libPath = System.getProperty("canvas.stream.library");
+            SymbolLookup lookup;
+            if (libPath != null && !libPath.isBlank() && java.nio.file.Files.isRegularFile(Path.of(libPath.trim()))) {
+                lookup = SymbolLookup.libraryLookup(Path.of(libPath.trim()).toAbsolutePath(), Arena.ofShared());
+            } else {
+                lookup = SymbolLookup.loaderLookup();
             }
-            SymbolLookup lookup = SymbolLookup.loaderLookup();
             sample = LINKER.downcallHandle(
                 lookup.find("cs_wg_biome_access_sample").orElseThrow(),
                 FunctionDescriptor.of(

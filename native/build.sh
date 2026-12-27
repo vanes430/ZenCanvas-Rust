@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Blood-native libcanvas_stream for the current OS/arch into <output-dir>/<os>-<arch>/.
+# Builds the Rust-native libcanvas_stream for the current OS/arch into <output-dir>/<os>-<arch>/.
 # Usage: native/build.sh <output-dir>
 set -euo pipefail
 
@@ -7,14 +7,14 @@ ROOT=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:?usage: native/build.sh <output-dir>}
 mkdir -p "$OUT"
 
-if [ -n "${BLOOD_BIN:-}" ]; then
-  BLOOD=$BLOOD_BIN
-elif command -v blood >/dev/null 2>&1; then
-  BLOOD=$(command -v blood)
-elif [ -x "$HOME/.blood/bin/blood" ]; then
-  BLOOD="$HOME/.blood/bin/blood"
+if [ -n "${FORGE_BIN:-}" ]; then
+  FORGE=$FORGE_BIN
+elif command -v forge >/dev/null 2>&1; then
+  FORGE=$(command -v forge)
+elif [ -x "$HOME/.forge/bin/forge" ]; then
+  FORGE="$HOME/.forge/bin/forge"
 else
-  echo "native/build.sh: blood not found (install Blood or set BLOOD_BIN)" >&2
+  echo "native/build.sh: forge not found (install Forge or set FORGE_BIN)" >&2
   exit 1
 fi
 
@@ -42,10 +42,12 @@ fi
 
 DEST="$OUT/$os-$arch"
 mkdir -p "$DEST"
-TMP="$DEST/.$LIB.tmp.$$"
-trap 'rm -f "$TMP"' EXIT
-
 cd "$ROOT"
-"$BLOOD" build zencanvas.blood.native --emit cdylib --release -o "$TMP"
-mv -f "$TMP" "$DEST/$LIB"
-echo "Built $DEST/$LIB (Blood)"
+"$FORGE" build --release
+SRC="$ROOT/target/release/$LIB"
+if [ ! -f "$SRC" ]; then
+  echo "native/build.sh: expected build artifact $SRC" >&2
+  exit 1
+fi
+cp -f "$SRC" "$DEST/$LIB"
+echo "Built $DEST/$LIB (Rust/Forge)"

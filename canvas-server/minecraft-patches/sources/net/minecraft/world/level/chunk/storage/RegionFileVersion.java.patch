@@ -24,7 +24,7 @@
 -            );
 -        }
 +        selected = VERSION_NONE;
-+        LOGGER.info("Region storage: B_LINEAR (blood native region: {}, native noise: {})", io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas Blood - B_LINEAR region + noise
++        LOGGER.info("Region storage: B_LINEAR (rust native region: {}, native noise: {})", io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas Rust - B_LINEAR region + noise
      }
  
      public static RegionFileVersion getSelected() {

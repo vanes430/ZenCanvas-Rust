@@ -1,6 +1,6 @@
 /*
- * canvas_stream_abi.h — minimal C ABI for ZenCanvas-Blood's native stream layer:
- *   - Blood-native B_LINEAR region streaming (hardcoded, .b_linear + .swp journal)
+ * canvas_stream_abi.h — minimal C ABI for ZenCanvas-Rust's native stream layer:
+ *   - Rust-native B_LINEAR region streaming (hardcoded, .b_linear + .swp journal)
  *   - MC 26.1.2 double-precision noise & density-slice tape evaluator
  *
  * Java calls these symbols through Panama FFM (java.lang.foreign).
@@ -44,7 +44,7 @@ enum cs_status {
 CS_EXPORT uint32_t cs_region_abi_version(void);
 
 /*
- * Opens/creates the Blood-native B_LINEAR single-file region (<path>, usually
+ * Opens/creates the Rust-native B_LINEAR single-file region (<path>, usually
  * r.X.Z.b_linear). Returns a bit-63-tagged opaque handle (0 on failure). Writes are
  * staged in the .swp journal and compressed into buckets on flush/close. The handle
  * works with cs_region_close/get/put/clear/has/exists/flush; cs_region_file_exists
@@ -286,7 +286,7 @@ CS_EXPORT int cs_nbt_encode(const uint8_t *slab, size_t slab_len,
                             uint8_t *wire, size_t wire_cap,
                             size_t *wire_len);
 
-/* DivineMC-inspired worldgen math exports (Blood native). */
+/* DivineMC-inspired worldgen math exports (Rust native). */
 CS_EXPORT uint32_t cs_wg_biome_access_sample(int64_t seed, int32_t x, int32_t y, int32_t z);
 CS_EXPORT int32_t  cs_wg_biome_access_batch(int64_t seed, const int32_t *xs, const int32_t *ys,
                                             const int32_t *zs, uint32_t *out, uint64_t n);

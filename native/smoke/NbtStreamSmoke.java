@@ -10,7 +10,7 @@ import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
 import java.util.Arrays;
 
-/** Smoke test for the Blood-native NBT slab codec (`cs_nbt_*`). */
+/** Smoke test for the Rust-native NBT slab codec (`cs_nbt_*`). */
 public final class NbtStreamSmoke {
     private static final int CS_OK = 0;
     private static final int CS_ERR_CORRUPT = -3;

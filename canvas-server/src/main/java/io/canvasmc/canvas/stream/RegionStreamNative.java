@@ -20,7 +20,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Panama FFM bridge to the Blood-native B_LINEAR region engine in libcanvas_stream.
+ * Panama FFM bridge to the Rust-native B_LINEAR region engine in libcanvas_stream.
  * RegionFile delegates every read/write/clear/flush/close to this hardcoded backend;
  * Java never parses or writes region file contents directly.
  */
@@ -86,8 +86,8 @@ public final class RegionStreamNative {
                 if (abiSymbol.isEmpty()) {
                     status = "library has no region ABI";
                 } else {
-                    trapCode = LINKER.downcallHandle(find(lookup, "blood_last_trap_code"), FunctionDescriptor.of(ValueLayout.JAVA_INT));
-                    trapMsg = LINKER.downcallHandle(find(lookup, "blood_last_trap_msg"), FunctionDescriptor.of(ValueLayout.ADDRESS));
+                    trapCode = LINKER.downcallHandle(find(lookup, "canvas_last_trap_code"), FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                    trapMsg = LINKER.downcallHandle(find(lookup, "canvas_last_trap_msg"), FunctionDescriptor.of(ValueLayout.ADDRESS));
                     MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
                     int version = (int) abi.invokeExact();
                     String abiTrap = trapDescription(trapCode, trapMsg, "cs_region_abi_version");
@@ -173,7 +173,7 @@ public final class RegionStreamNative {
     }
 
     /**
-     * Reads (and thereby clears semantics of) the thread-local Blood trap record immediately after
+     * Reads (and thereby clears semantics of) the thread-local Rust trap record immediately after
      * a native call. Native cdylib exports return their zero sentinel on a trap, so a zero status
      * or handle is only trustworthy once this record is zero too.
      */
@@ -198,7 +198,7 @@ public final class RegionStreamNative {
         if (message.isEmpty()) {
             message = "<no message>";
         }
-        return operation + " trapped in Blood native code (code=" + code + "): " + message;
+        return operation + " trapped in Rust native code (code=" + code + "): " + message;
     }
 
     private static String trapDescription(final String operation) {
@@ -279,7 +279,7 @@ public final class RegionStreamNative {
 
     public static long open(final Path path, final Path folder, final boolean sync, final int versionId) throws IOException {
         if (!AVAILABLE) {
-            throw new IOException("Blood B_LINEAR native region backend is unavailable: " + STATUS);
+            throw new IOException("Rust B_LINEAR native region backend is unavailable: " + STATUS);
         }
         requireLinearHeader(path);
         try (Arena arena = Arena.ofConfined()) {
@@ -326,7 +326,7 @@ public final class RegionStreamNative {
     }
 
     private static IOException legacyRegionError(final Path path) {
-        return new IOException("Region file " + path + " is not a Blood B_LINEAR file (missing BLIN header). "
+        return new IOException("Region file " + path + " is not a Rust B_LINEAR file (missing BLIN header). "
             + "It may contain legacy Anvil data from an older Java-fallback run; this build does not convert region files. "
             + "Restore a B_LINEAR backup or regenerate the world/region before starting.");
     }

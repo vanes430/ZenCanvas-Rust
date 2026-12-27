@@ -1,64 +1,43 @@
-# ZenCanvas-Blood
+# ZenCanvas-Rust
 
-A fork of ZenCanvas (CanvasMC 26.1.2) whose **native stream layer is written in Blood** (not C).
-The server JVM is format-blind: Blood owns region storage, compression, and the native noise
-evaluator.
+A fork of ZenCanvas (CanvasMC 26.1.2) whose **native stream layer is written in Rust** (built with
+[Forge](https://github.com/0xtlt/forge)). The server JVM is format-blind: Rust owns region
+storage, compression, the noise evaluator, and the CNBT codec.
 
 ## Project Info
 
-- **Native Blood library** (`native/`, package `zencanvas.blood.native`, ~2,629+ LOC):
-  - native noise and density-slice tape evaluator (`f32 sample_and_lerp` + zero-copy `Improved` pointer math; **1.55x** faster than Java in `NoiseParitySmoke` microbench, **22,496** comparisons with `1e-3` tolerance and non-finite mismatch guard)
-  - native **B_LINEAR** region backend (hardcoded; no Anvil/zlib fallback backend, `region-file-compression` ignored)
-  - native **CNBT** flat-slab codec (`cs_nbt_*`: zero-allocation validator + modified UTF-8 check + round-trip encode) with safe Panama FFM bridge (`NbtStreamNative.java`)
-- **B_LINEAR storage**: `r.X.Z.b_linear`, 16×64 chunk buckets, Zstd compression via Blood
-  `std.compress.zstd`, raw NBT payloads staged through `.b_linear.swp`, coalesced single-write header flush, reusable compaction buffer, auto-compaction on close, swap journal preserved on failed close.
+- **Native Rust library** (`native/`, crate `canvas_stream`, cdylib `libcanvas_stream`):
+  - **B_LINEAR** region backend (hardcoded; no Anvil/zlib fallback, `region-file-compression` ignored):
+    512-byte `BLIN` v1 header, 16x64 buckets, Zstd (system `libzstd`), `.swp` crash journal, flush
+    preflight for the 256 MiB bucket cap, compaction on close, ABI v2.
+  - MC 26.1.2 noise and density-slice tape evaluator: bit-exact `f64` against Java (22,496 parity
+    comparisons), zero-copy ImprovedNoise pointer math, plus DivineMC worldgen helpers.
+  - CNBT flat-slab codec (`cs_nbt_*`) with safe Panama FFM bridge (`NbtStreamNative.java`).
 - **Chunk-load optimizations**: single-pass block counting, palette remap cache, fast chunk-read
-  stream, single-call 64 KiB thread-local FFM region reads, fast-path `has_linear_locked`, `r.data` pre-reserve on bucket load, parallel region close.
-- **Compatibility verified**: **Worlds 4.6.1** (`worlds:testworld` fresh + force-load, 31 `.b_linear` files, 0 errors), clean restart verified across 109 `.b_linear` files (123.32 MB, 0 bad `BLIN`, 0 `.swp`, 0 `.mca`).
-- **Base: Minecraft 26.1.2** (do not port 26.4-only APIs or legacy Linear formats).
-
-### Benchmark (Chunky radius 2000 = 63,001 chunks)
-
-Same recipe for both sides: Amazon Corretto 25.0.5.1, 16-core EPYC 9354, 31 GB RAM, AFFINITY
-scheduler, `-Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC`,
-`--add-modules=jdk.incubator.vector`, aggressive chunk system always enabled, RCON polling 0.2 s.
-
-| Metric | Original 26.1.2 | ZenCanvas-Blood B_LINEAR | Result |
-|---|---:|---:|---|
-| Fresh — wall | 146.20 s | **133.08 s** | Blood faster by 13.12 s |
-| Fresh — wall CPS | 430.9 | **473.4** | Blood ahead by 42.5 CPS |
-| Fresh region size | 580.9 MB | **391.48 MB** | Blood saves 189.42 MB |
-| Force-load — wall | 17.13 s | **16.53 s** | Blood faster by 0.60 s |
-| Force-load — wall CPS | 3,677 | **3,811** (4,023.8 live) | Blood ahead by 134 CPS |
-| Errors | 0 | 0 | None on both sides |
+  stream, single-call 64 KiB thread-local FFM region reads, parallel region close.
+- **Base: Minecraft 26.1.2** (do not port 26.4-only APIs or legacy formats).
 
 ### Build & Run
 
-Requires **Blood 0.0.23+** (`https://github.com/anomalyco/blood`, default `~/.blood/bin/blood` or
-`BLOOD_BIN`), **Clang 16+**, and `lld`.
+Requires **Rust** + **Forge** (`https://github.com/0xtlt/forge`, default `~/.forge/bin/forge` or
+`FORGE_BIN`), a C linker (`clang`/`lld` recommended), and system `libzstd` at runtime.
 
 ```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+export PATH="$HOME/.forge/bin:$PATH"
 ./gradlew applyAllPatches
 ./gradlew createPaperclipJar
 # jar: canvas-server/build/libs/canvas-paperclip-26.1.2.local-SNAPSHOT.jar
 ```
 
-```bash
-/opt/corretto-25/bin/java \
-  --add-modules=jdk.incubator.vector \
-  -Xms4G -Xmx4G -XX:+AlwaysPreTouch -XX:+UseParallelGC \
-  -jar server.jar --nogui
-```
+Native build only: `bash native/build.sh /tmp/canvas-native`. See `native/README.md` and
+`native/smoke/` (`RegionStreamSmoke`, `NoiseParitySmoke`, `NbtStreamSmoke`, `DivineWorldgenSmoke`).
 
-Native build only: `bash native/build.sh /tmp/canvas-native`. See `native/README.md` for the native
-layer and `native/smoke/` for the smoke tests (`RegionStreamSmoke`, `NoiseParitySmoke`, `NbtStreamSmoke`).
+**Storage note:** ZenCanvas-Rust hardcodes **B_LINEAR**; old `.mca` worlds are not converted or read
+(back them up first). Existing B_LINEAR worlds remain directly compatible. A clean shutdown flushes
+and compacts; an unclean crash replays the journaled `.swp` on next open.
 
-**Storage note:** ZenCanvas-Blood hardcodes **B_LINEAR**; old `.mca` worlds are not converted or
-read in this mode (back them up first). A clean shutdown flushes and compacts; an unclean crash replays the journaled `.swp` on next open. Native noise and B_LINEAR are both always enabled; B_LINEAR is the only
-native region format and has no flag.
-
-**License:** follows upstream **GNU GPL-3.0**; Blood is MIT. Provenance details are in
-`native/README.md`.
+**License:** follows upstream **GNU GPL-3.0**; provenance details are in `native/README.md`.
 
 ---
 

@@ -1,4 +1,4 @@
-name: Build & Release ZenCanvas-Blood
+name: Build & Release ZenCanvas-Rust
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-zencanvas-blood-${{ github.ref }}
+  group: build-zencanvas-rust-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,21 +36,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: zencanvas-blood-buildcache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: zencanvas-blood-buildcache-${{ runner.os }}-
+          key: zencanvas-rust-buildcache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: zencanvas-rust-buildcache-${{ runner.os }}-
 
       - name: Cache gradle downloaded modules & plugins
         uses: actions/cache@v4
         with:
           path: ~/.gradle/caches/modules-2
-          key: zencanvas-blood-modules-${{ runner.os }}-${{ hashFiles('build.gradle.kts', 'settings.gradle.kts', 'gradle.properties') }}
-          restore-keys: zencanvas-blood-modules-${{ runner.os }}-
+          key: zencanvas-rust-modules-${{ runner.os }}-${{ hashFiles('build.gradle.kts', 'settings.gradle.kts', 'gradle.properties') }}
+          restore-keys: zencanvas-rust-modules-${{ runner.os }}-
 
       - name: Cache project weaver/mache caches
         uses: actions/cache@v4
         with:
           path: .gradle/caches
-          key: zencanvas-blood-weaver-${{ runner.os }}-26.1.2-${{ hashFiles('build.gradle.kts', 'gradle.properties') }}
+          key: zencanvas-rust-weaver-${{ runner.os }}-26.1.2-${{ hashFiles('build.gradle.kts', 'gradle.properties') }}
 
       - name: Configure git identity
         run: |
@@ -62,23 +62,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          # ZenCanvas-Blood numbers builds continuously from the latest published release + 1.
+          # ZenCanvas-Rust numbers builds continuously from the latest published release + 1.
           LATEST=$(gh release list -R "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
-            --jq '[.[].tagName | select(test("^(26\\.1\\.2-build\\.|build-)[0-9]+$")) | capture("(?<n>[0-9]+)$").n | tonumber] | max // 0' \
+            --jq '[.[].tagName | select(test("^(26\\.1\\.2-build\\.|build-)[0-9]+(-Rust)?$")) | capture("^(?:26\\.1\\.2-build\\.|build-)(?<n>[0-9]+)").n | tonumber] | max // 0' \
             2>/dev/null || echo 0)
           case "$LATEST" in ''|*[!0-9]*) LATEST=0 ;; esac
           BUILD_NUMBER=$((LATEST + 1))
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
           echo "Latest release build: $LATEST; next build number: $BUILD_NUMBER"
 
-      - name: Install Blood
+      - name: Install Rust & Forge
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld
-          curl --retry 8 --retry-all-errors --retry-delay 5 -fsSL -o /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-          sh /tmp/blood-install.sh --version 0.0.23
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          sudo apt-get install -y clang lld libzstd1
+          curl --proto '=https' --tlsv1.2 --retry 8 --retry-all-errors --retry-delay 5 -fsSL -o /tmp/forge-install.sh https://raw.githubusercontent.com/0xtlt/forge/main/install.sh
+          sh /tmp/forge-install.sh
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          "$HOME/.forge/bin/forge" --version
+          "$HOME/.forge/bin/forge" doctor
 
       - name: Apply patches
         run: |
@@ -101,9 +102,13 @@ jobs:
           javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/RegionStreamSmoke.java
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" RegionStreamSmoke
-          javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/NoiseParitySmoke.java
+          javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/NoiseParitySmoke.java native/smoke/NbtStreamSmoke.java native/smoke/DivineWorldgenSmoke.java
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" NoiseParitySmoke
+          java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
+            -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" NbtStreamSmoke
+          java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
+            -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" DivineWorldgenSmoke
 
       - name: Publish numbered release
         if: github.ref == 'refs/heads/master'

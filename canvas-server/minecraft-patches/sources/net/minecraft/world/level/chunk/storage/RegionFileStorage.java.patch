@@ -5,9 +5,9 @@
      private final it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet nonExistingRegionFiles = new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet();
      private static String getRegionFileName(final int chunkX, final int chunkZ) {
 -        return "r." + (chunkX >> REGION_SHIFT) + "." + (chunkZ >> REGION_SHIFT) + ".mca";
-+        // Canvas start - Blood-native B_LINEAR region format (hardcoded; managed by Blood)
++        // Canvas start - Rust-native B_LINEAR region format (hardcoded; managed by Rust)
 +        return "r." + (chunkX >> REGION_SHIFT) + "." + (chunkZ >> REGION_SHIFT) + ".b_linear";
-+        // Canvas end - Blood-native B_LINEAR region format
++        // Canvas end - Rust-native B_LINEAR region format
      }
  
      private boolean doesRegionFilePossiblyExist(final long position) {
@@ -16,7 +16,7 @@
          final Path regionPath = this.folder.resolve(getRegionFileName(chunkX, chunkZ));
  
 -        if (!java.nio.file.Files.exists(regionPath)) {
-+        // Canvas Blood - B_LINEAR region files are always addressed by the Blood backend
++        // Canvas Rust - B_LINEAR region files are always addressed by the Rust backend
 +        final boolean regionExists = io.canvasmc.canvas.stream.RegionStreamNative.isEnabled()
 +            ? io.canvasmc.canvas.stream.RegionStreamNative.fileExists(regionPath)
 +            : java.nio.file.Files.exists(regionPath);

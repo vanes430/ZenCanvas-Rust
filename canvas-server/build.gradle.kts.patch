@@ -113,13 +113,13 @@
 +val nativeStreamDir = layout.buildDirectory.dir("native")
 +val buildNativeStream by tasks.registering(Exec::class) {
 +    group = "build"
-+    description = "Builds the Blood-native stream library (zlib, region, noise) for the current platform"
++    description = "Builds the Rust-native stream library (region, noise, NBT) for the current platform"
 +    val outputDir = nativeStreamDir.get().asFile
 +    outputs.dir(outputDir)
 +    inputs.dir(rootProject.file("native/src"))
 +    inputs.dir(rootProject.file("native/include"))
-+    inputs.file(rootProject.file("native/package.blood"))
-+    inputs.file(rootProject.file("native/blood-lint.json"))
++    inputs.file(rootProject.file("native/Cargo.toml"))
++    inputs.file(rootProject.file("native/Cargo.lock"))
 +    inputs.file(rootProject.file("native/build.sh"))
 +    commandLine("bash", rootProject.file("native/build.sh").absolutePath, outputDir.absolutePath)
 +}
