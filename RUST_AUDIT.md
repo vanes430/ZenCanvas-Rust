@@ -2,7 +2,7 @@
 
 > **Scope**: `native/` (`canvas_stream` crate, Rust edition 2024), Java 25 Panama FFM bridges (`canvas-server/src/main/java/io/canvasmc/canvas/stream/`), dan build/CI pipeline (`native/build.sh`, `.github/workflows/build.yml`).
 > **Status Baseline**: `cargo test --offline` lulus (9/9), `cargo check --all-targets --offline` bersih tanpa warning.
-> **Status Perbaikan**: AUD-01 s/d AUD-10 selesai dikerjakan dan terverifikasi (`cargo test` 9/9, `native/build.sh` release sukses, keempat smoke test Java lulus melawan ABI baru — termasuk descriptor `cs_wg_aquifer_refresh_dist` dengan parameter `packed_pos_len`).
+> **Status Perbaikan**: AUD-01 s/d AUD-10 dikerjakan di commit `85c15467`; temuan lanjutan **AUD-11 s/d AUD-14** dikerjakan di commit berikutnya (`packed_pos_len` disamakan ke `u32`/Opsi A, `regs`/`stack` jadi `MaybeUninit`, urutan step CI diperbaiki, dan `native/src/` dipecah jadi `region/`+`noise/`+`nbt/` multi-file dengan `CS_*` tersentralisasi di `lib.rs` — 32 simbol C ABI identik, `cargo test` 9/9 dan keempat smoke test Java lulus).
 
 > **Keputusan AUD-10 (dead code)**: permukaan `nbt`/`DivineWorldgenNative`/`CanvasStreamAbi` tetap dipertahankan di ABI (belum disambungkan ke runtime server, hanya startup log + smoke). Setelah AUD-01/AUD-04 diperbaiki, keduanya aman dipakai; penyambungan ke runtime atau pemangkasan dari binary rilis dievaluasi saat ada pemakai nyata.
 
@@ -211,3 +211,84 @@ Namun terdapat beberapa temuan **keamanan memori (UB/abort)**, **reliabilitas da
   - [x] `cd native && cargo test --offline` lulus semua (termasuk test baru untuk AUD-01, AUD-03, AUD-04).
   - [x] `bash native/build.sh /tmp/canvas-native` sukses build release.
   - [x] Seluruh smoke test Java (`RegionStreamSmoke`, `NoiseParitySmoke`, `NbtStreamSmoke`, `DivineWorldgenSmoke`) lulus.
+
+---
+
+## Follow-up Audit (Post Commit `85c15467`)
+
+Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`, `AUD-05`, `AUD-06`, `AUD-07`, dan `AUD-09` sudah tepat, namun perbaikan pada `AUD-01`, `AUD-08`, dan `AUD-10` menyisakan 3 temuan berikut:
+
+| ID | Severity | Area | Ringkasan |
+|---|---|---|---|
+| [AUD-11](#aud-11) | **Critical** | `noise.rs` / Java FFM (`AUD-01`) | ABI mismatch pada `packed_pos_len`: Rust menerima `usize` (64-bit), Java mengirim `ValueLayout.JAVA_INT` (32-bit) |
+| [AUD-12](#aud-12) | **Critical** | `noise.rs` (`AUD-08`) | Rust UB: membentuk `&mut [f64]` dan `&mut [u32]` atas memori `scratch` yang uninitialized di `cs_wg_slice_eval` |
+| [AUD-13](#aud-13) | **Low** | `.github/workflows/build.yml` (`AUD-10`) | Step `Rust unit tests` & `Rust clippy` dijalankan sebelum step `Install Rust & Forge` |
+| [AUD-14](#aud-14) | **Refactor** | `native/src/*` | Pecah file monolitik (`noise.rs` 2.292 LOC, `region.rs` 1.759 LOC, `nbt.rs` 670 LOC) ke struktur multi-file yang ringkas |
+
+### <a id="aud-11"></a>AUD-11 — ABI Type Mismatch `packed_pos_len` (`usize` vs `JAVA_INT`) (`Critical`)
+
+- **Lokasi**:
+  - `native/src/noise.rs:1845` (`packed_pos_len: usize`)
+  - `canvas-server/src/main/java/io/canvasmc/canvas/stream/DivineWorldgenNative.java:71`, `176` (`ValueLayout.JAVA_INT`)
+  - `canvas-server/src/main/java/io/canvasmc/canvas/stream/CanvasStreamAbi.java:214`, `881`, `904` (`ValueLayout.JAVA_INT`)
+- **Masalah**:
+  Pada Linux/macOS 64-bit, `usize` berukuran 64-bit (`ValueLayout.JAVA_LONG`), sedangkan Java FFM mendeklarasikan argumen ke-11 ini sebagai `ValueLayout.JAVA_INT` (32-bit). Karena argumen ke-11 dikirim lewat stack pada x86_64 SysV ABI, Java hanya menulis 32-bit ke stack slot sementara Rust membaca 64-bit — 32 bit atas berisi sampah stack, yang dapat membuat bounds check `pos_idx1 >= packed_pos_len` bocor/invalid.
+- **Rencana Perbaikan**:
+  - **Opsi A (disarankan)**: Ubah parameter `packed_pos_len` di `native/src/noise.rs` (`cs_wg_aquifer_refresh_dist` dan `cs_wg_aquifer_refresh_dist_inner`) menjadi `u32` agar konsisten dengan `ValueLayout.JAVA_INT` dan parameter count lainnya (`nodes_c: u32`), serta sesuaikan test `aquifer_refresh_dist_bounds_checked` memakai `packed.len() as u32`.
+  - **Opsi B**: Ubah descriptor di `DivineWorldgenNative.java` dan `CanvasStreamAbi.java` menjadi `ValueLayout.JAVA_LONG` dan oper `(long) packedPos.length`.
+
+### <a id="aud-12"></a>AUD-12 — Undefined Behavior: `&mut [f64]` / `&mut [u32]` atas Memori Uninitialized di `cs_wg_slice_eval` (`Critical`)
+
+- **Lokasi**: `native/src/noise.rs:1388-1394` (`cs_wg_slice_eval_inner`) dan `eval_tape`
+- **Masalah**:
+  Setelah `AUD-08` hanya men-zero bagian `stamp`, `regs` dan `stack` langsung dibuat via `std::slice::from_raw_parts_mut(aligned_ptr as *mut f64, count)` dan `std::slice::from_raw_parts_mut(aligned_ptr.add(count * 12) as *mut u32, count)` dari buffer `scratch` yang bisa uninitialized (unit test `slice_eval_with_unaligned_scratch_and_flat_cache` sendiri mengirim `Vec::with_capacity` uninit). Menurut validity invariant Rust, membentuk `&mut [f64]` atau `&mut [u32]` atas memori uninitialized adalah **immediate Undefined Behavior**, meskipun tidak pernah dibaca sebelum ditulis.
+- **Rencana Perbaikan**:
+  1. Ubah `regs` menjadi `&mut [std::mem::MaybeUninit<f64>]` dan `stack` menjadi `&mut [std::mem::MaybeUninit<u32>]` di `cs_wg_slice_eval_inner` dan `eval_tape`.
+  2. Di `eval_tape`, tulis ke `regs[iu].write(val)` / `stack[sp].write(node)` dan baca dengan `unsafe { regs[au].assume_init() }` / `unsafe { stack[sp - 1].assume_init() }` (sound karena hanya dibaca saat `stamp[au] == generation` dan `sp > 0`).
+  3. Pertahankan zeroing hanya untuk `stamp` (`count * 4` byte) sehingga tetap hemat 75% memory bandwidth sekaligus 100% bebas UB.
+
+### <a id="aud-13"></a>AUD-13 — Urutan Step CI `cargo test` Sebelum `Install Rust & Forge` (`Low`)
+
+- **Lokasi**: `.github/workflows/build.yml:35-41`
+- **Masalah**:
+  Step `Rust unit tests` dan `Rust clippy (advisory)` diletakkan sebelum step `Install Rust & Forge` (yang menginstal `clang`, `lld`, `libzstd1`, dan toolchain). Jika runner belum memiliki `libzstd1` atau versi `rustc` yang sesuai sebelum step instalasi, test bisa gagal atau memakai toolchain berbeda dari build rilis.
+- **Rencana Perbaikan**:
+  Pindahkan step `Rust unit tests` dan `Rust clippy (advisory)` tepat setelah step `Install Rust & Forge`.
+
+### <a id="aud-14"></a>AUD-14 — Refactor ke Struktur Multi-File yang Ringkas (`Refactor`)
+
+- **Lokasi**: `native/src/noise.rs` (2.292 LOC), `native/src/region.rs` (1.759 LOC), `native/src/nbt.rs` (670 LOC), `native/src/lib.rs` (96 LOC)
+- **Masalah**:
+  Seluruh logic saat ini menumpuk di 3 file besar (total ~4.817 LOC), sehingga sulit dibaca, direview, dan dirawat. Konstanta error code (`CS_OK`, `CS_ERR_*`) juga diduplikasi di setiap file.
+- **Rencana Struktur Target** (target ~200–450 LOC per file, tanpa mengubah satu pun simbol C ABI):
+  ```text
+  native/src/
+  ├── lib.rs              # Crate root, konstanta CS_OK/CS_ERR_*, ffi_guard, canvas_last_trap_*
+  ├── region/
+  │   ├── mod.rs          # Export C ABI (cs_region_*), RwLock handle table, unit tests
+  │   ├── io.rs           # Helper file Unix (open, pread/pread_into_ptr, pwrite, fsync, ftruncate, O_DSYNC)
+  │   ├── zstd.rs         # Dynamic dlopen libzstd, Encoder, DStream, TLS pooling, zstd_decompress
+  │   ├── linear.rs       # Struct LinearRegion, ensure_loaded, replay_swap, put/clear/read/has
+  │   └── flush.rs        # MasterSink, encode_bucket, rollback_flush, flush_locked, compact_locked, close_linear
+  ├── noise/
+  │   ├── mod.rs          # Export C ABI (cs_noise_*, cs_wg_*), RwLock registries (banks/programs), unit tests
+  │   ├── model.rs        # Struct Bank/Program/Node/Noise + binary Reader & parser (parse_bank, parse_program)
+  │   ├── math.rs         # Java bit-exact math (java_min/max/d2i/d2l, wrap) + Improved/Perlin/Normal/Blended eval
+  │   ├── tape.rs         # EvalCtx, eval_tape (dengan MaybeUninit), evaluator node density
+  │   └── divine.rs       # DivineMC worldgen math (biome_access, aquifer_refresh_dist, biome_search_tree)
+  └── nbt/
+      ├── mod.rs          # Export C ABI (cs_nbt_*), slab header read/write, unit tests
+      └── validate.rs     # validate_mutf8, iterative validate_payload, validate_wire
+  ```
+- **Aturan Refactor**:
+  1. Sentralisasi konstanta `CS_OK` & `CS_ERR_*` di `lib.rs` (hapus duplikasi di `region`/`noise`/`nbt`).
+  2. Pertahankan seluruh simbol `#[unsafe(no_mangle)] pub extern "C" fn` identik 100% agar tidak ada breaking change pada FFM bridge Java.
+  3. Pertahankan semua unit test (bisa diletakkan di masing-masing submodul atau di `mod.rs`) dan pastikan `cargo test --offline` serta 4 smoke test Java lulus penuh.
+
+### Checklist Follow-up
+
+- [x] Fix `AUD-11`: Samakan tipe ABI `packed_pos_len` (`u32` di Rust atau `JAVA_LONG` di Java FFM).
+- [x] Fix `AUD-12`: Gunakan `&mut [MaybeUninit<f64>]` dan `&mut [MaybeUninit<u32>]` untuk `regs` & `stack` di `cs_wg_slice_eval` / `eval_tape`.
+- [x] Fix `AUD-13`: Pindahkan step `Rust unit tests` & `Rust clippy` di `.github/workflows/build.yml` setelah `Install Rust & Forge`.
+- [x] Fix `AUD-14`: Pecah `region.rs`, `noise.rs`, dan `nbt.rs` ke struktur multi-file di atas + sentralisasi `CS_OK`/`CS_ERR_*` di `lib.rs`.
+- [x] Verifikasi ulang: `cargo test --offline`, `native/build.sh`, dan 4 smoke test Java.

@@ -44,6 +44,12 @@ pub(crate) fn clear_trap() {
 /// FFI boundary. Panics must never unwind across `extern "C"` (that aborts the JVM
 /// process on edition 2024); every export in `noise`/`nbt`/`region` goes through
 /// this guard. The no-panic path is a single `catch_unwind` + trap check.
+pub(crate) const CS_OK: i32 = 0;
+pub(crate) const CS_ERR_INVALID_ARG: i32 = -1;
+pub(crate) const CS_ERR_IO: i32 = -2;
+pub(crate) const CS_ERR_CORRUPT: i32 = -3;
+pub(crate) const CS_ERR_TOO_LARGE: i32 = -7;
+pub(crate) const CS_ERR_NOT_FOUND: i32 = -9;
 pub(crate) const CS_ERR_INTERNAL: i32 = -8;
 
 pub(crate) fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
