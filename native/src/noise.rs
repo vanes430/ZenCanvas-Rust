@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 const BANK_MAGIC: u32 = 0x424E_5343;
 const BANK_VERSION: u32 = 1;
@@ -34,6 +34,7 @@ const CS_ERR_INVALID_ARG: i32 = -1;
 const CS_ERR_CORRUPT: i32 = -3;
 const CS_ERR_TOO_LARGE: i32 = -7;
 const CS_ERR_NOT_FOUND: i32 = -9;
+const CS_ERR_INTERNAL: i32 = -8;
 
 const JAVA_INT_MAX: i32 = 2147483647;
 const JAVA_INT_MIN: i32 = -2147483648;
@@ -103,14 +104,14 @@ struct Program {
 
 // ------------------------------------------------------------------ handle registries
 
-fn banks() -> &'static Mutex<HashMap<u64, Arc<Bank>>> {
-    static BANKS: OnceLock<Mutex<HashMap<u64, Arc<Bank>>>> = OnceLock::new();
-    BANKS.get_or_init(|| Mutex::new(HashMap::new()))
+fn banks() -> &'static RwLock<HashMap<u64, Arc<Bank>>> {
+    static BANKS: OnceLock<RwLock<HashMap<u64, Arc<Bank>>>> = OnceLock::new();
+    BANKS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn programs() -> &'static Mutex<HashMap<u64, Arc<Program>>> {
-    static PROGRAMS: OnceLock<Mutex<HashMap<u64, Arc<Program>>>> = OnceLock::new();
-    PROGRAMS.get_or_init(|| Mutex::new(HashMap::new()))
+fn programs() -> &'static RwLock<HashMap<u64, Arc<Program>>> {
+    static PROGRAMS: OnceLock<RwLock<HashMap<u64, Arc<Program>>>> = OnceLock::new();
+    PROGRAMS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn next_handle() -> u64 {
@@ -120,7 +121,7 @@ fn next_handle() -> u64 {
 
 fn store_bank(bank: Bank) -> u64 {
     let handle = next_handle();
-    let mut map = banks().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = banks().write().unwrap_or_else(|e| e.into_inner());
     map.insert(handle, Arc::new(bank));
     handle
 }
@@ -129,7 +130,7 @@ fn lookup_bank(handle: u64) -> Option<Arc<Bank>> {
     if handle == 0 {
         return None;
     }
-    let map = banks().lock().unwrap_or_else(|e| e.into_inner());
+    let map = banks().read().unwrap_or_else(|e| e.into_inner());
     map.get(&handle).cloned()
 }
 
@@ -138,7 +139,7 @@ fn destroy_bank(handle: u64) {
         return;
     }
     let removed = {
-        let mut map = banks().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = banks().write().unwrap_or_else(|e| e.into_inner());
         map.remove(&handle)
     };
     drop(removed);
@@ -146,7 +147,7 @@ fn destroy_bank(handle: u64) {
 
 fn store_program(program: Program) -> u64 {
     let handle = next_handle();
-    let mut map = programs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = programs().write().unwrap_or_else(|e| e.into_inner());
     map.insert(handle, Arc::new(program));
     handle
 }
@@ -155,7 +156,7 @@ fn lookup_program(handle: u64) -> Option<Arc<Program>> {
     if handle == 0 {
         return None;
     }
-    let map = programs().lock().unwrap_or_else(|e| e.into_inner());
+    let map = programs().read().unwrap_or_else(|e| e.into_inner());
     map.get(&handle).cloned()
 }
 
@@ -164,7 +165,7 @@ fn destroy_program(handle: u64) {
         return;
     }
     let removed = {
-        let mut map = programs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = programs().write().unwrap_or_else(|e| e.into_inner());
         map.remove(&handle)
     };
     drop(removed);
@@ -1220,11 +1221,19 @@ fn eval_tape(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_noise_abi_version() -> u32 {
+    crate::ffi_guard(0, || cs_noise_abi_version_inner())
+}
+
+fn cs_noise_abi_version_inner() -> u32 {
     1
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_noise_bank_create(blob: *const u8, blob_len: usize) -> u64 {
+    crate::ffi_guard(0, || cs_noise_bank_create_inner(blob, blob_len))
+}
+
+fn cs_noise_bank_create_inner(blob: *const u8, blob_len: usize) -> u64 {
     if blob.is_null() || blob_len == 0 || blob_len > isize::MAX as usize {
         return 0;
     }
@@ -1237,11 +1246,19 @@ pub extern "C" fn cs_noise_bank_create(blob: *const u8, blob_len: usize) -> u64 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_noise_bank_destroy(bank: u64) {
+    crate::ffi_guard((), || cs_noise_bank_destroy_inner(bank))
+}
+
+fn cs_noise_bank_destroy_inner(bank: u64) {
     destroy_bank(bank);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_program_create(blob: *const u8, blob_len: usize) -> u64 {
+    crate::ffi_guard(0, || cs_wg_program_create_inner(blob, blob_len))
+}
+
+fn cs_wg_program_create_inner(blob: *const u8, blob_len: usize) -> u64 {
     if blob.is_null() || blob_len == 0 || blob_len > isize::MAX as usize {
         return 0;
     }
@@ -1254,11 +1271,19 @@ pub extern "C" fn cs_wg_program_create(blob: *const u8, blob_len: usize) -> u64 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_program_destroy(program: u64) {
+    crate::ffi_guard((), || cs_wg_program_destroy_inner(program))
+}
+
+fn cs_wg_program_destroy_inner(program: u64) {
     destroy_program(program);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_program_scratch_bytes(program: u64) -> usize {
+    crate::ffi_guard(0, || cs_wg_program_scratch_bytes_inner(program))
+}
+
+fn cs_wg_program_scratch_bytes_inner(program: u64) -> usize {
     match lookup_program(program) {
         Some(p) => p.scratch_bytes as usize,
         None => 0,
@@ -1267,6 +1292,26 @@ pub extern "C" fn cs_wg_program_scratch_bytes(program: u64) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_slice_eval(
+    bank: u64,
+    program: u64,
+    flat_caches: *const f64,
+    flat_count: u32,
+    flat_size: u32,
+    first_noise_x: i32,
+    first_noise_z: i32,
+    block_x: i32,
+    block_z: i32,
+    y0: i32,
+    dy: i32,
+    out: *mut f64,
+    n: u32,
+    scratch: *mut u8,
+    scratch_bytes: usize,
+) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_slice_eval_inner(bank, program, flat_caches, flat_count, flat_size, first_noise_x, first_noise_z, block_x, block_z, y0, dy, out, n, scratch, scratch_bytes))
+}
+
+fn cs_wg_slice_eval_inner(
     bank: u64,
     program: u64,
     flat_caches: *const f64,
@@ -1336,10 +1381,12 @@ pub extern "C" fn cs_wg_slice_eval(
 
     // SAFETY: `aligned_ptr` is 8-byte aligned within `scratch` with at least `count * 16` bytes
     // available, partitioned into three disjoint regions: `regs` (count * 8), `stamp` (count * 4),
-    // and `stack` (count * 4). Scratch may be uninitialized, so it is zeroed before slicing.
+    // and `stack` (count * 4). Only `stamp` is zeroed: `eval_tape` reads a `regs`/`stack` slot
+    // only after writing it in the same generation (`stamp[iu] == generation`, generation >= 1),
+    // and a zeroed stamp can never match a live generation, so stale scratch bytes are never read.
     let (regs, stamp, stack) = unsafe {
         let aligned_ptr = scratch.add(pad);
-        std::ptr::write_bytes(aligned_ptr, 0, need);
+        std::ptr::write_bytes(aligned_ptr.add(count * 8), 0, count * 4);
         let regs = std::slice::from_raw_parts_mut(aligned_ptr as *mut f64, count);
         let stamp = std::slice::from_raw_parts_mut(aligned_ptr.add(count * 8) as *mut u32, count);
         let stack = std::slice::from_raw_parts_mut(aligned_ptr.add(count * 12) as *mut u32, count);
@@ -1380,6 +1427,20 @@ pub extern "C" fn cs_wg_slice_eval(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_improved_batch(
+    bank: u64,
+    id: u32,
+    x: *const f64,
+    y: *const f64,
+    z: *const f64,
+    y_scale: *const f64,
+    y_fudge: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_improved_batch_inner(bank, id, x, y, z, y_scale, y_fudge, out, n))
+}
+
+fn cs_wg_improved_batch_inner(
     bank: u64,
     id: u32,
     x: *const f64,
@@ -1443,6 +1504,18 @@ pub extern "C" fn cs_wg_perlin_batch(
     out: *mut f64,
     n: usize,
 ) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_perlin_batch_inner(bank, id, x, y, z, out, n))
+}
+
+fn cs_wg_perlin_batch_inner(
+    bank: u64,
+    id: u32,
+    x: *const f64,
+    y: *const f64,
+    z: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
     if bank == 0 {
         return CS_ERR_INVALID_ARG;
     }
@@ -1492,6 +1565,18 @@ pub extern "C" fn cs_wg_normal_batch(
     out: *mut f64,
     n: usize,
 ) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_normal_batch_inner(bank, id, x, y, z, out, n))
+}
+
+fn cs_wg_normal_batch_inner(
+    bank: u64,
+    id: u32,
+    x: *const f64,
+    y: *const f64,
+    z: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
     if bank == 0 {
         return CS_ERR_INVALID_ARG;
     }
@@ -1533,6 +1618,18 @@ pub extern "C" fn cs_wg_normal_batch(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_blended_batch(
+    bank: u64,
+    id: u32,
+    block_x: *const f64,
+    block_y: *const f64,
+    block_z: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_blended_batch_inner(bank, id, block_x, block_y, block_z, out, n))
+}
+
+fn cs_wg_blended_batch_inner(
     bank: u64,
     id: u32,
     block_x: *const f64,
@@ -1668,11 +1765,26 @@ fn biome_access_sample(seed: i64, x: i32, y: i32, z: i32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_biome_access_sample(seed: i64, x: i32, y: i32, z: i32) -> u32 {
+    crate::ffi_guard(0, || cs_wg_biome_access_sample_inner(seed, x, y, z))
+}
+
+fn cs_wg_biome_access_sample_inner(seed: i64, x: i32, y: i32, z: i32) -> u32 {
     biome_access_sample(seed, x, y, z)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_biome_access_batch(
+    seed: i64,
+    xs: *const i32,
+    ys: *const i32,
+    zs: *const i32,
+    out: *mut u32,
+    n: u64,
+) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_biome_access_batch_inner(seed, xs, ys, zs, out, n))
+}
+
+fn cs_wg_biome_access_batch_inner(
     seed: i64,
     xs: *const i32,
     ys: *const i32,
@@ -1730,8 +1842,25 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
     x: i32,
     y: i32,
     z: i32,
+    packed_pos_len: usize,
 ) -> i32 {
-    if packed_pos.is_null() || res.is_null() || size_x <= 0 || size_z <= 0 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_aquifer_refresh_dist_inner(packed_pos, res, start_x, start_y, start_z, size_x, size_z, x, y, z, packed_pos_len))
+}
+
+fn cs_wg_aquifer_refresh_dist_inner(
+    packed_pos: *const u16,
+    res: *mut u32,
+    start_x: i32,
+    start_y: i32,
+    start_z: i32,
+    size_x: i32,
+    size_z: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    packed_pos_len: usize,
+) -> i32 {
+    if packed_pos.is_null() || res.is_null() || size_x <= 0 || size_z <= 0 || packed_pos_len == 0 {
         return -1;
     }
     let gx: i32 = x.wrapping_sub(5) >> 4;
@@ -1749,17 +1878,30 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
         while off_z <= 1 {
             let gzmul: i32 = (gz.wrapping_add(off_z)) << 4;
             let idx0: u32 = index.wrapping_sub(1);
-            let lx: i32 = gx.wrapping_sub(start_x);
-            let ly: i32 = gy.wrapping_add(off_y).wrapping_sub(start_y);
-            let lz: i32 = gz.wrapping_add(off_z).wrapping_sub(start_z);
-            let pos_idx0: u32 = (ly
-                .wrapping_mul(size_z)
-                .wrapping_add(lz)
-                .wrapping_mul(size_x)
-                .wrapping_add(lx)) as u32;
-            // SAFETY: Caller guarantees `packed_pos` covers the 3D aquifer cell grid
-            // containing `(lx, ly, lz)` and `(lx + 1, ly, lz)`.
-            let p0: u32 = unsafe { load_u16_le(packed_pos, pos_idx0 as u64) } as u32;
+            let lx: i64 = gx as i64 - start_x as i64;
+            let ly: i64 = gy as i64 + off_y as i64 - start_y as i64;
+            let lz: i64 = gz as i64 + off_z as i64 - start_z as i64;
+            if lx < 0 || ly < 0 || lz < 0 || lx >= size_x as i64 || lz >= size_z as i64 {
+                return -1;
+            }
+            let pos_idx0: u64 = match (ly as u64)
+                .checked_mul(size_z as u64)
+                .and_then(|v| v.checked_add(lz as u64))
+                .and_then(|v| v.checked_mul(size_x as u64))
+                .and_then(|v| v.checked_add(lx as u64))
+            {
+                Some(v) => v,
+                None => return -1,
+            };
+            let pos_idx1: u64 = match pos_idx0.checked_add(1) {
+                Some(v) => v,
+                None => return -1,
+            };
+            if pos_idx1 >= packed_pos_len as u64 {
+                return -1;
+            }
+            // SAFETY: `pos_idx0`/`pos_idx1` are bounds-checked against `packed_pos_len` above.
+            let p0: u32 = unsafe { load_u16_le(packed_pos, pos_idx0) } as u32;
             let dx0: i32 = (gx << 4)
                 .wrapping_add((p0 >> 8) as i32)
                 .wrapping_sub(x);
@@ -1773,9 +1915,8 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
                 .wrapping_add(dz0.wrapping_mul(dz0)) as u32;
 
             let idx1: u32 = index.wrapping_sub(2);
-            let pos_idx1: u32 = pos_idx0.wrapping_add(1);
-            // SAFETY: Same grid-bounds guarantee as `pos_idx0`.
-            let p1: u32 = unsafe { load_u16_le(packed_pos, pos_idx1 as u64) } as u32;
+            // SAFETY: Same bounds check as `pos_idx0` above.
+            let p1: u32 = unsafe { load_u16_le(packed_pos, pos_idx1) } as u32;
             let dx1: i32 = (gx.wrapping_add(1) << 4)
                 .wrapping_add((p1 >> 8) as i32)
                 .wrapping_sub(x);
@@ -1789,8 +1930,8 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
                 .wrapping_add(dz1.wrapping_mul(dz1)) as u32;
 
             let slot: usize = 12u32.wrapping_sub(index) as usize;
-            ps[slot] = (d0 << 20) | (idx0 << 16) | pos_idx0;
-            ps[slot + 1] = (d1 << 20) | (idx1 << 16) | pos_idx1;
+            ps[slot] = (d0 << 20) | (idx0 << 16) | (pos_idx0 as u32);
+            ps[slot + 1] = (d1 << 20) | (idx1 << 16) | (pos_idx1 as u32);
             index = index.wrapping_sub(2);
             off_z += 1;
         }
@@ -1872,6 +2013,21 @@ fn biome_node_dist(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_wg_biome_search_tree_calc_args(
+    nodes: *const u8,
+    nodes_c: u32,
+    tree_depth: u32,
+    p0: i16,
+    p1: i16,
+    p2: i16,
+    p3: i16,
+    p4: i16,
+    p5: i16,
+    p6: i16,
+) -> u32 {
+    crate::ffi_guard(0, || cs_wg_biome_search_tree_calc_args_inner(nodes, nodes_c, tree_depth, p0, p1, p2, p3, p4, p5, p6))
+}
+
+fn cs_wg_biome_search_tree_calc_args_inner(
     nodes: *const u8,
     nodes_c: u32,
     tree_depth: u32,
@@ -2051,6 +2207,27 @@ mod tests {
 
         cs_wg_program_destroy(prog);
         cs_noise_bank_destroy(bank);
+    }
+
+    #[test]
+    fn aquifer_refresh_dist_bounds_checked() {
+        let packed = [0u16; 12];
+        let mut res = [0u32; 4];
+        // Grid origin far from the sample cell: local coords go negative -> -1, no OOB read.
+        let rc = cs_wg_aquifer_refresh_dist(
+            packed.as_ptr(), res.as_mut_ptr(), 10, 0, 0, 2, 2, 0, 0, 0, packed.len(),
+        );
+        assert_eq!(rc, -1);
+        // Origin matching the first cell (gx=gy=gz=-1 for x=y=z=0): in bounds -> 0.
+        let rc = cs_wg_aquifer_refresh_dist(
+            packed.as_ptr(), res.as_mut_ptr(), -1, -1, -1, 2, 2, 0, 0, 0, packed.len(),
+        );
+        assert_eq!(rc, 0);
+        // Buffer too short for the far corner cell -> -1.
+        let rc = cs_wg_aquifer_refresh_dist(
+            packed.as_ptr(), res.as_mut_ptr(), -1, -1, -1, 2, 2, 0, 0, 0, 4,
+        );
+        assert_eq!(rc, -1);
     }
 
     #[test]

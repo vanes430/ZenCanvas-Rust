@@ -17,9 +17,11 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
+use crate::ffi_guard;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const CS_OK: i32 = 0;
 const CS_ERR_INVALID_ARG: i32 = -1;
@@ -45,10 +47,7 @@ const LINEAR_SWAP_HDR: u64 = 16;
 const LINEAR_HANDLE_TAG: u64 = 0x8000_0000_0000_0000;
 const LINEAR_HANDLE_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 
-#[cfg(target_os = "linux")]
-const O_DSYNC_VALUE: c_int = 4096;
-#[cfg(not(target_os = "linux"))]
-const O_DSYNC_VALUE: c_int = 0x400000;
+const O_DSYNC_VALUE: c_int = libc::O_DSYNC;
 
 fn region_index(x: i32, z: i32) -> u32 {
     ((x & 31) + (z & 31) * 32) as u32
@@ -149,6 +148,34 @@ fn pread_slice(file: &File, buf: &mut [u8], off: u64) -> Result<u64, ()> {
     Ok(done as u64)
 }
 
+/// `pread` directly into a caller-owned raw buffer (no zero-fill, no temporary slice
+/// over possibly-uninitialized memory). Loops on EINTR and short reads.
+fn pread_into_ptr(file: &File, out: *mut u8, len: usize, off: u64) -> Result<u64, ()> {
+    let mut done: usize = 0;
+    while done < len {
+        // SAFETY: Caller guarantees `out` is valid for writing `len` bytes.
+        let rc = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                out.add(done) as *mut c_void,
+                len - done,
+                (off + done as u64) as libc::off_t,
+            )
+        };
+        if rc > 0 {
+            done += rc as usize;
+        } else if rc == 0 {
+            break;
+        } else {
+            match std::io::Error::last_os_error().kind() {
+                ErrorKind::Interrupted => continue,
+                _ => return Err(()),
+            }
+        }
+    }
+    Ok(done as u64)
+}
+
 fn pwrite_slice(file: &File, buf: &[u8], off: u64) -> Result<(), ()> {
     let total = buf.len();
     let mut done: usize = 0;
@@ -217,7 +244,11 @@ fn load_zstd() -> Option<Zstd> {
     // lifetime of the process via `OnceLock`.
     unsafe {
         let mut handle: *mut c_void = std::ptr::null_mut();
-        for name in [c"libzstd.so.1", c"libzstd.so"] {
+        #[cfg(target_os = "macos")]
+        let lib_names = [c"libzstd.1.dylib", c"libzstd.dylib"];
+        #[cfg(not(target_os = "macos"))]
+        let lib_names = [c"libzstd.so.1", c"libzstd.so"];
+        for name in lib_names {
             handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY);
             if !handle.is_null() {
                 break;
@@ -510,10 +541,7 @@ fn zstd_decompress(z: &'static Zstd, compressed: &[u8], raw_len: usize) -> Optio
 
 struct LinearRegion {
     file: Option<File>,
-    _sync: bool,
-    _version_id: i32,
     path: String,
-    _folder: String,
     offsets: [u64; LINEAR_BUCKETS],
     comp_lens: [u32; LINEAR_BUCKETS],
     raw_lens: [u32; LINEAR_BUCKETS],
@@ -562,6 +590,10 @@ impl LinearRegion {
     }
 
     fn ensure_loaded(&mut self, bucket: u32) -> i32 {
+        self.ensure_loaded_with(bucket, None)
+    }
+
+    fn ensure_loaded_with(&mut self, bucket: u32, file_override: Option<&File>) -> i32 {
         let bi = bucket as usize;
         if bi >= LINEAR_BUCKETS {
             return CS_ERR_INVALID_ARG;
@@ -613,8 +645,12 @@ impl LinearRegion {
             return CS_ERR_CORRUPT;
         }
         comp.resize(comp_len as usize, 0);
-        let Some(file) = self.file.as_ref() else {
-            return CS_ERR_IO;
+        let file = match file_override {
+            Some(f) => f,
+            None => match self.file.as_ref() {
+                Some(f) => f,
+                None => return CS_ERR_IO,
+            },
         };
         let got = match pread_slice(file, &mut comp, off) {
             Ok(g) => g,
@@ -749,9 +785,9 @@ fn replay_swap(r: &mut LinearRegion) -> bool {
 
 fn open_linear_impl(
     path: String,
-    folder: String,
+    _folder: String,
     sync: bool,
-    version_id: i32,
+    _version_id: i32,
 ) -> Option<LinearRegion> {
     let file = open_region_file(&path, sync)?;
     let current_size = file_size(&file)?;
@@ -792,10 +828,7 @@ fn open_linear_impl(
     let swap_file = open_region_file(&swap_path, sync)?;
     let mut state = LinearRegion {
         file: Some(file),
-        _sync: sync,
-        _version_id: version_id,
         path,
-        _folder: folder,
         offsets,
         comp_lens,
         raw_lens,
@@ -911,6 +944,30 @@ fn encode_bucket(
     CS_OK
 }
 
+fn rollback_flush(
+    r: &mut LinearRegion,
+    saved_offsets: [u64; LINEAR_BUCKETS],
+    saved_comp_lens: [u32; LINEAR_BUCKETS],
+    saved_raw_lens: [u32; LINEAR_BUCKETS],
+    start_file_size: u64,
+    touched_master: bool,
+) {
+    r.offsets = saved_offsets;
+    r.comp_lens = saved_comp_lens;
+    r.raw_lens = saved_raw_lens;
+    r.file_size = start_file_size;
+    if touched_master {
+        if let Some(file) = r.file.as_ref() {
+            let _ = ftruncate_file(file, start_file_size);
+        }
+    }
+    for b in 0..LINEAR_BUCKETS {
+        if r.dirty[b] != 0 {
+            r.unload_bucket(b);
+        }
+    }
+}
+
 fn flush_locked(r: &mut LinearRegion) -> i32 {
     let any_dirty = r.dirty.iter().any(|&d| d != 0);
     if !any_dirty {
@@ -934,14 +991,18 @@ fn flush_locked(r: &mut LinearRegion) -> i32 {
     // master file. This keeps peak RAM bounded to one bucket instead of accumulating
     // every dirty bucket's uncompressed slots up front.
     let encode_res = with_tls_encoder(z, |enc| {
-        let Some(write_file) = r.file.as_ref().and_then(|f| f.try_clone().ok()) else {
+        // Borrow the master file by taking it out of the region state for the
+        // duration of the encode (no dup syscall per flush); `ensure_loaded_with`
+        // and the sink both use it, and it is restored before returning.
+        let Some(write_file) = r.file.take() else {
             return CS_ERR_IO;
         };
+        let rc = (|| {
         for b in 0..LINEAR_BUCKETS {
             if r.dirty[b] == 0 {
                 continue;
             }
-            let lrc = r.ensure_loaded(b as u32);
+            let lrc = r.ensure_loaded_with(b as u32, Some(&write_file));
             if lrc != CS_OK {
                 return lrc;
             }
@@ -972,23 +1033,13 @@ fn flush_locked(r: &mut LinearRegion) -> i32 {
             r.unload_bucket(b);
         }
         CS_OK
+        })();
+        r.file = Some(write_file);
+        rc
     });
     let encode_rc = encode_res.unwrap_or(CS_ERR_IO);
     if encode_rc != CS_OK {
-        r.offsets = saved_offsets;
-        r.comp_lens = saved_comp_lens;
-        r.raw_lens = saved_raw_lens;
-        r.file_size = start_file_size;
-        if touched_master {
-            if let Some(file) = r.file.as_ref() {
-                let _ = ftruncate_file(file, start_file_size);
-            }
-        }
-        for b in 0..LINEAR_BUCKETS {
-            if r.dirty[b] != 0 {
-                r.unload_bucket(b);
-            }
-        }
+        rollback_flush(r, saved_offsets, saved_comp_lens, saved_raw_lens, start_file_size, touched_master);
         return encode_rc;
     }
 
@@ -1002,9 +1053,15 @@ fn flush_locked(r: &mut LinearRegion) -> i32 {
         put_le32(&mut hdr, base + 12, r.raw_lens[b]);
     }
     let Some(file) = r.file.as_ref() else {
+        rollback_flush(r, saved_offsets, saved_comp_lens, saved_raw_lens, start_file_size, touched_master);
         return CS_ERR_IO;
     };
     if pwrite_slice(file, &hdr, 0).is_err() || !fsync_file(file) {
+        // Header may be partially written and is not durable: roll the in-memory
+        // offsets/file_size back to the pre-flush state and truncate any appended
+        // blobs. The journal (.swp) is intentionally left intact so the dirty
+        // buckets replay on the next open.
+        rollback_flush(r, saved_offsets, saved_comp_lens, saved_raw_lens, start_file_size, touched_master);
         return CS_ERR_IO;
     }
     // The master header is durable before the journal is cleared. Persist the journal
@@ -1256,13 +1313,9 @@ fn read_chunk_locked(
         let Some(swap_file) = r.swap_file.as_ref() else {
             return CS_ERR_IO;
         };
-        // SAFETY: Caller guarantees `out` is valid for `out_cap >= need_usize` writable bytes.
-        // The buffer may be uninitialized, so zero it before forming a byte slice for `read_at`.
-        let buf = unsafe {
-            std::ptr::write_bytes(out, 0, need_usize);
-            std::slice::from_raw_parts_mut(out, need_usize)
-        };
-        return match pread_slice(swap_file, buf, off) {
+        // SAFETY: Caller guarantees `out` is valid for `out_cap >= need_usize` writable bytes
+        // (possibly uninitialized); `pread` writes directly into it.
+        return match pread_into_ptr(swap_file, out, need_usize, off) {
             Ok(got) if got == need => CS_OK,
             _ => CS_ERR_IO,
         };
@@ -1304,13 +1357,20 @@ fn has_locked(r: &mut LinearRegion, x: i32, z: i32) -> bool {
 
 type RegionTable = HashMap<u64, Arc<Mutex<LinearRegion>>>;
 
-fn table() -> &'static Mutex<RegionTable> {
-    static TABLE: OnceLock<Mutex<RegionTable>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+fn table() -> &'static RwLock<RegionTable> {
+    static TABLE: OnceLock<RwLock<RegionTable>> = OnceLock::new();
+    TABLE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn lock_table() -> MutexGuard<'static, RegionTable> {
-    match table().lock() {
+fn lock_table() -> RwLockWriteGuard<'static, RegionTable> {
+    match table().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+fn read_table() -> RwLockReadGuard<'static, RegionTable> {
+    match table().read() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     }
@@ -1320,7 +1380,7 @@ fn lookup(handle: u64) -> Option<Arc<Mutex<LinearRegion>>> {
     if handle == 0 {
         return None;
     }
-    lock_table().get(&handle).cloned()
+    read_table().get(&handle).cloned()
 }
 
 fn insert_region(region: LinearRegion) -> u64 {
@@ -1362,24 +1422,7 @@ fn with_region<R>(
 }
 
 /* ------------------------------- Trap wrapping ------------------------------ */
-
-fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
-    crate::clear_trap();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(v) => v,
-        Err(payload) => {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "native region panic".to_string()
-            };
-            crate::note_trap(CS_ERR_INTERNAL, &msg);
-            default
-        }
-    }
-}
+// `ffi_guard` lives in lib.rs and is shared by region/noise/nbt exports.
 
 /// # Safety
 /// If `ptr` is non-null, it must point to a valid NUL-terminated C string.
@@ -1405,6 +1448,10 @@ pub extern "C" fn cs_region_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_region_file_exists(path: *const c_char) -> i32 {
     ffi_guard(0, || {
+        if get_zstd().is_none() {
+            crate::note_trap(CS_ERR_IO, "libzstd not found: system libzstd is required to open a linear region");
+            return 0;
+        }
         let Some(p) = (unsafe { cstr_to_owned(path) }) else {
             return 0;
         };
@@ -1420,6 +1467,10 @@ pub extern "C" fn cs_region_open_linear(
     version_id: i32,
 ) -> u64 {
     ffi_guard(0, || {
+        if get_zstd().is_none() {
+            crate::note_trap(CS_ERR_IO, "libzstd not found: system libzstd is required to open a linear region");
+            return 0;
+        }
         let Some(p) = (unsafe { cstr_to_owned(path) }) else {
             return 0;
         };
@@ -1536,11 +1587,7 @@ pub extern "C" fn cs_region_has(handle: u64, x: i32, z: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_region_exists(handle: u64, x: i32, z: i32) -> i32 {
-    ffi_guard(0, || {
-        with_region(handle, 0, 0, |r| {
-            if has_locked(r, x, z) { 1 } else { 0 }
-        })
-    })
+    cs_region_has(handle, x, z)
 }
 
 #[unsafe(no_mangle)]
@@ -1575,7 +1622,7 @@ pub extern "C" fn cs_region_recover(handle: u64, retire: c_int) -> i32 {
             }
             CS_OK
         } else {
-            let exists = lock_table().contains_key(&handle);
+            let exists = read_table().contains_key(&handle);
             if exists { CS_OK } else { CS_ERR_INVALID_ARG }
         }
     })

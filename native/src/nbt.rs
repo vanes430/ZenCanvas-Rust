@@ -12,6 +12,7 @@ const CS_OK: i32 = 0;
 const CS_ERR_INVALID_ARG: i32 = -1;
 const CS_ERR_CORRUPT: i32 = -3;
 const CS_ERR_TOO_LARGE: i32 = -7;
+const CS_ERR_INTERNAL: i32 = -8;
 
 // Standard NBT tag IDs.
 const TAG_END: u8 = 0;
@@ -46,8 +47,8 @@ fn read_be_u16(buf: &[u8], off: usize) -> u16 {
 }
 
 #[inline]
-fn read_be_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn read_be_i32(buf: &[u8], off: usize) -> i32 {
+    i32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline]
@@ -103,138 +104,199 @@ fn validate_mutf8(bytes: &[u8]) -> i32 {
 }
 
 /// Validates wire-NBT payload framing and counts total tags (dry run / fast validator).
+/// Iterative version with an explicit fixed-size frame stack on the caller's stack:
+/// hostile deeply-nested payloads cannot overflow the thread stack via recursion.
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Compound,
+    List { elem: u8, remaining: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    kind: FrameKind,
+    depth: u32,
+}
+
 fn validate_payload(
     wire: &[u8],
     pos: &mut usize,
-    tag: u8,
-    depth: u32,
+    root: u8,
     tags: &mut u32,
 ) -> i32 {
-    if depth > CS_NBT_MAX_DEPTH {
-        return CS_ERR_CORRUPT;
-    }
-    *tags = tags.wrapping_add(1);
     let wire_len = wire.len();
-    let remaining = wire_len.saturating_sub(*pos);
-    match tag {
-        TAG_BYTE => {
-            if remaining < 1 {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += 1;
+    // Root (depth 0) plus up to CS_NBT_MAX_DEPTH nested containers.
+    let mut stack: [Option<Frame>; 513] = [None; 513];
+    let mut sp: usize = 0;
+    let mut cur_tag = root;
+    let mut cur_depth: u32 = 0;
+    'outer: loop {
+        if cur_depth > CS_NBT_MAX_DEPTH {
+            return CS_ERR_CORRUPT;
         }
-        TAG_SHORT => {
-            if remaining < 2 {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += 2;
-        }
-        TAG_INT | TAG_FLOAT => {
-            if remaining < 4 {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += 4;
-        }
-        TAG_LONG | TAG_DOUBLE => {
-            if remaining < 8 {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += 8;
-        }
-        TAG_BYTE_ARRAY => {
-            if remaining < 4 {
-                return CS_ERR_CORRUPT;
-            }
-            let n = read_be_u32(wire, *pos) as usize;
-            *pos += 4;
-            if n > wire_len - *pos {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += n;
-        }
-        TAG_STRING => {
-            if remaining < 2 {
-                return CS_ERR_CORRUPT;
-            }
-            let n = read_be_u16(wire, *pos) as usize;
-            *pos += 2;
-            if n > wire_len - *pos {
-                return CS_ERR_CORRUPT;
-            }
-            let vrc = validate_mutf8(&wire[*pos..*pos + n]);
-            if vrc != CS_OK {
-                return vrc;
-            }
-            *pos += n;
-        }
-        TAG_INT_ARRAY => {
-            if remaining < 4 {
-                return CS_ERR_CORRUPT;
-            }
-            let n = read_be_u32(wire, *pos) as usize;
-            *pos += 4;
-            if (n as u64) > ((wire_len - *pos) as u64) / 4 {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += n * 4;
-        }
-        TAG_LONG_ARRAY => {
-            if remaining < 4 {
-                return CS_ERR_CORRUPT;
-            }
-            let n = read_be_u32(wire, *pos) as usize;
-            *pos += 4;
-            if (n as u64) > ((wire_len - *pos) as u64) / 8 {
-                return CS_ERR_CORRUPT;
-            }
-            *pos += n * 8;
-        }
-        TAG_LIST => {
-            if remaining < 5 {
-                return CS_ERR_CORRUPT;
-            }
-            let elem = wire[*pos];
-            let n = read_be_u32(wire, *pos + 1);
-            *pos += 5;
-            let mut i: u32 = 0;
-            while i < n {
-                let rc = validate_payload(wire, pos, elem, depth.saturating_add(1), tags);
-                if rc != CS_OK {
-                    return rc;
+        *tags = tags.wrapping_add(1);
+        let remaining = wire_len.saturating_sub(*pos);
+        match cur_tag {
+            TAG_BYTE => {
+                if remaining < 1 {
+                    return CS_ERR_CORRUPT;
                 }
-                i = i.wrapping_add(1);
+                *pos += 1;
+            }
+            TAG_SHORT => {
+                if remaining < 2 {
+                    return CS_ERR_CORRUPT;
+                }
+                *pos += 2;
+            }
+            TAG_INT | TAG_FLOAT => {
+                if remaining < 4 {
+                    return CS_ERR_CORRUPT;
+                }
+                *pos += 4;
+            }
+            TAG_LONG | TAG_DOUBLE => {
+                if remaining < 8 {
+                    return CS_ERR_CORRUPT;
+                }
+                *pos += 8;
+            }
+            TAG_BYTE_ARRAY => {
+                if remaining < 4 {
+                    return CS_ERR_CORRUPT;
+                }
+                // Java DataInput.readInt(): signed length; negative is corrupt.
+                let n = read_be_i32(wire, *pos);
+                *pos += 4;
+                if n < 0 || n as usize > wire_len - *pos {
+                    return CS_ERR_CORRUPT;
+                }
+                *pos += n as usize;
+            }
+            TAG_STRING => {
+                if remaining < 2 {
+                    return CS_ERR_CORRUPT;
+                }
+                let n = read_be_u16(wire, *pos) as usize;
+                *pos += 2;
+                if n > wire_len - *pos {
+                    return CS_ERR_CORRUPT;
+                }
+                let vrc = validate_mutf8(&wire[*pos..*pos + n]);
+                if vrc != CS_OK {
+                    return vrc;
+                }
+                *pos += n;
+            }
+            TAG_INT_ARRAY => {
+                if remaining < 4 {
+                    return CS_ERR_CORRUPT;
+                }
+                let n = read_be_i32(wire, *pos);
+                *pos += 4;
+                if n < 0 || (n as u64) > ((wire_len - *pos) as u64) / 4 {
+                    return CS_ERR_CORRUPT;
+                }
+                *pos += n as usize * 4;
+            }
+            TAG_LONG_ARRAY => {
+                if remaining < 4 {
+                    return CS_ERR_CORRUPT;
+                }
+                let n = read_be_i32(wire, *pos);
+                *pos += 4;
+                if n < 0 || (n as u64) > ((wire_len - *pos) as u64) / 8 {
+                    return CS_ERR_CORRUPT;
+                }
+                *pos += n as usize * 8;
+            }
+            TAG_LIST => {
+                if remaining < 5 {
+                    return CS_ERR_CORRUPT;
+                }
+                let elem = wire[*pos];
+                // Java signed length; vanilla treats `<= 0` as an empty list.
+                let n = read_be_i32(wire, *pos + 1);
+                *pos += 5;
+                if sp >= stack.len() {
+                    return CS_ERR_CORRUPT;
+                }
+                stack[sp] = Some(Frame {
+                    kind: FrameKind::List {
+                        elem,
+                        remaining: if n <= 0 { 0 } else { n as u32 },
+                    },
+                    depth: cur_depth,
+                });
+                sp += 1;
+            }
+            TAG_COMPOUND => {
+                if sp >= stack.len() {
+                    return CS_ERR_CORRUPT;
+                }
+                stack[sp] = Some(Frame {
+                    kind: FrameKind::Compound,
+                    depth: cur_depth,
+                });
+                sp += 1;
+            }
+            _ => return CS_ERR_CORRUPT,
+        }
+        // Advance to the next tag from the innermost open container.
+        loop {
+            if sp == 0 {
+                return CS_OK;
+            }
+            let frame = stack[sp - 1].expect("frame slot occupied");
+            match frame.kind {
+                FrameKind::Compound => {
+                    if wire_len - *pos < 1 {
+                        return CS_ERR_CORRUPT;
+                    }
+                    let child = wire[*pos];
+                    *pos += 1;
+                    if child == TAG_END {
+                        stack[sp - 1] = None;
+                        sp -= 1;
+                        continue;
+                    }
+                    if wire_len - *pos < 2 {
+                        return CS_ERR_CORRUPT;
+                    }
+                    let klen = read_be_u16(wire, *pos) as usize;
+                    *pos += 2;
+                    if klen > wire_len - *pos {
+                        return CS_ERR_CORRUPT;
+                    }
+                    let krc = validate_mutf8(&wire[*pos..*pos + klen]);
+                    if krc != CS_OK {
+                        return krc;
+                    }
+                    *pos += klen;
+                    cur_tag = child;
+                    cur_depth = frame.depth.saturating_add(1);
+                    continue 'outer;
+                }
+                FrameKind::List { elem, remaining } => {
+                    if remaining == 0 {
+                        stack[sp - 1] = None;
+                        sp -= 1;
+                        continue;
+                    }
+                    stack[sp - 1] = Some(Frame {
+                        kind: FrameKind::List {
+                            elem,
+                            remaining: remaining - 1,
+                        },
+                        depth: frame.depth,
+                    });
+                    cur_tag = elem;
+                    cur_depth = frame.depth.saturating_add(1);
+                    continue 'outer;
+                }
             }
         }
-        TAG_COMPOUND => loop {
-            if wire_len - *pos < 1 {
-                return CS_ERR_CORRUPT;
-            }
-            let child = wire[*pos];
-            *pos += 1;
-            if child == TAG_END {
-                break;
-            }
-            if wire_len - *pos < 2 {
-                return CS_ERR_CORRUPT;
-            }
-            let klen = read_be_u16(wire, *pos) as usize;
-            *pos += 2;
-            if klen > wire_len - *pos {
-                return CS_ERR_CORRUPT;
-            }
-            let krc = validate_mutf8(&wire[*pos..*pos + klen]);
-            if krc != CS_OK {
-                return krc;
-            }
-            *pos += klen;
-            let rc = validate_payload(wire, pos, child, depth.saturating_add(1), tags);
-            if rc != CS_OK {
-                return rc;
-            }
-        },
-        _ => return CS_ERR_CORRUPT,
     }
-    CS_OK
 }
 
 struct DecodedMeta {
@@ -245,6 +307,10 @@ struct DecodedMeta {
 
 fn validate_wire(wire: &[u8]) -> Result<DecodedMeta, i32> {
     let wire_len = wire.len();
+    // The slab header stores the wire length as u32; anything larger cannot round-trip.
+    if wire_len > u32::MAX as usize {
+        return Err(CS_ERR_TOO_LARGE);
+    }
     if wire_len < 3 {
         return Err(CS_ERR_INVALID_ARG);
     }
@@ -262,7 +328,7 @@ fn validate_wire(wire: &[u8]) -> Result<DecodedMeta, i32> {
     }
     let mut pos = 3 + name_len;
     let mut tags: u32 = 0;
-    let rc = validate_payload(wire, &mut pos, root, 0, &mut tags);
+    let rc = validate_payload(wire, &mut pos, root, &mut tags);
     if rc != CS_OK {
         return Err(rc);
     }
@@ -313,11 +379,28 @@ fn validate_slab_header(slab: &[u8]) -> Result<usize, i32> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_nbt_abi_version() -> u32 {
+    crate::ffi_guard(CS_NBT_ABI_VERSION, || cs_nbt_abi_version_inner())
+}
+
+fn cs_nbt_abi_version_inner() -> u32 {
     CS_NBT_ABI_VERSION
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_nbt_decode(
+    wire: *const u8,
+    wire_len: usize,
+    flags: u32,
+    slab: *mut u8,
+    slab_cap: usize,
+    out_slab_len: *mut u64,
+    out_root_type: *mut u32,
+    out_tag_count: *mut u32,
+) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_nbt_decode_inner(wire, wire_len, flags, slab, slab_cap, out_slab_len, out_root_type, out_tag_count))
+}
+
+fn cs_nbt_decode_inner(
     wire: *const u8,
     wire_len: usize,
     flags: u32,
@@ -361,6 +444,16 @@ pub extern "C" fn cs_nbt_decode(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs_nbt_encode(
+    slab: *const u8,
+    slab_len: usize,
+    wire: *mut u8,
+    wire_cap: usize,
+    out_wire_len: *mut u64,
+) -> i32 {
+    crate::ffi_guard(CS_ERR_INTERNAL, || cs_nbt_encode_inner(slab, slab_len, wire, wire_cap, out_wire_len))
+}
+
+fn cs_nbt_encode_inner(
     slab: *const u8,
     slab_len: usize,
     wire: *mut u8,
@@ -489,6 +582,55 @@ mod tests {
         // SAFETY: encode wrote `out_wire_len` bytes.
         unsafe { roundtrip.set_len(out_wire_len as usize) };
         assert_eq!(roundtrip, wire);
+    }
+
+    fn decode_size_query(wire: &[u8]) -> (i32, u64, u32, u32) {
+        let mut slab_len = 0u64;
+        let mut root_type = 0u32;
+        let mut tag_count = 0u32;
+        let rc = cs_nbt_decode(
+            wire.as_ptr(),
+            wire.len(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut slab_len,
+            &mut root_type,
+            &mut tag_count,
+        );
+        (rc, slab_len, root_type, tag_count)
+    }
+
+    #[test]
+    fn signed_lengths_and_deep_nesting() {
+        // Negative byte-array length is corrupt in Java semantics.
+        let mut bad = vec![TAG_COMPOUND, 0, 0];
+        bad.push(TAG_BYTE_ARRAY);
+        bad.extend_from_slice(&0u16.to_be_bytes());
+        bad.extend_from_slice(&(-1i32).to_be_bytes());
+        bad.push(TAG_END);
+        assert_eq!(decode_size_query(&bad).0, CS_ERR_CORRUPT);
+
+        // Negative list length reads as an empty list (vanilla behavior).
+        let mut empty_list = vec![TAG_COMPOUND, 0, 0];
+        empty_list.push(TAG_LIST);
+        empty_list.extend_from_slice(&1u16.to_be_bytes());
+        empty_list.push(b'l');
+        empty_list.push(TAG_END);
+        empty_list.extend_from_slice(&(-3i32).to_be_bytes());
+        empty_list.push(TAG_END);
+        let (rc, _, _, tags) = decode_size_query(&empty_list);
+        assert_eq!(rc, CS_ERR_TOO_LARGE); // size query: valid wire, null slab
+        assert_eq!(tags, 2); // root compound + the list itself
+
+        // 600 nested compounds exceed the depth cap without recursion blowup.
+        let mut deep = vec![TAG_COMPOUND];
+        deep.extend_from_slice(&0u16.to_be_bytes());
+        for _ in 0..600 {
+            deep.push(TAG_COMPOUND);
+            deep.extend_from_slice(&0u16.to_be_bytes());
+        }
+        assert_eq!(decode_size_query(&deep).0, CS_ERR_CORRUPT);
     }
 
     #[test]

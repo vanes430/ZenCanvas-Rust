@@ -234,9 +234,9 @@ public final class RegionStreamNative {
     }
 
     /**
-     * Reads the trap record (while the current thread still owns any TAKEN slot), then recovers
-     * that slot on this same native thread before returning the error. Cross-thread close workers
-     * can then claim the poison IDLE slot and retire it; a live BUSY box is left untouched.
+     * Reads the trap record, then asks the native layer to recover the handle on this
+     * thread before returning the error: with {@code retire} the region is closed
+     * (flush + handle-table removal), otherwise the handle is left untouched.
      */
     private static String trapDescription(final String operation, final long handle, final boolean retire) {
         String trap = trapDescription(operation);

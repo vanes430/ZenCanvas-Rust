@@ -10,11 +10,13 @@ import java.lang.invoke.MethodHandle;
 import java.util.Optional;
 
 /**
- * Safe, zero-allocation Panama FFM bridge to the Rust-native NBT flat-slab codec ({@code cs_nbt_*}).
+ * Safe Panama FFM bridge to the Rust-native NBT flat-slab codec ({@code cs_nbt_*}).
  *
- * <p>Uses heap-backed thread-local scratch segments to avoid contended shared-session counters
- * across chunk worker threads. Every native failure returns {@code null} / {@code -1} so callers
- * can fall back to standard Java {@code NbtIo} without crashing.</p>
+ * <p>Every call allocates its segments (input copy, out-params, result) in a fresh confined
+ * arena and copies the result back to a Java array, so this is a convenience bridge rather
+ * than a zero-allocation hot path (the native codec itself does not allocate). Every native
+ * failure returns {@code null} / {@code -1} so callers can fall back to standard Java
+ * {@code NbtIo} without crashing.</p>
  */
 public final class NbtStreamNative {
     public static final int ABI_VERSION = 1;

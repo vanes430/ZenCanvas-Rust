@@ -47,9 +47,13 @@ allocation, caller-owned flat slab, modified UTF-8 validation, max depth 512).
   `smoke/DivineWorldgenSmoke.java` — CI smoke/parity tests
 - `build.sh` — `forge build --release`
 
-Needs Forge (`https://github.com/0xtlt/forge`, default `~/.forge/bin/forge` or `FORGE_BIN`) and a
-C linker (`clang`/`lld` recommended). The runtime loads the system `libzstd.so.1` for B_LINEAR
-bucket compression.
+Needs Forge (`https://github.com/0xtlt/forge`, default `~/.forge/bin/forge` or `FORGE_BIN`; if
+Forge is absent the script falls back to plain `cargo build --release`) and a
+C linker (`clang`/`lld` recommended). The runtime loads the system `libzstd.so.1`
+(`libzstd.1.dylib` on macOS) for B_LINEAR bucket compression.
+
+Supported targets are **Linux and macOS (Unix)** only: the region layer uses Unix
+`pread`/`pwrite`/`O_DSYNC` and `dlopen`. Windows builds are rejected by `native/build.sh`.
 
 ```sh
 bash native/build.sh /tmp/canvas-native

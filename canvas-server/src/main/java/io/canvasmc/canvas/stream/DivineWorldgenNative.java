@@ -67,6 +67,7 @@ public final class DivineWorldgenNative {
                         ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT
                     )
                 );
@@ -172,7 +173,7 @@ public final class DivineWorldgenNative {
             MemorySegment pSeg = arena.allocateFrom(ValueLayout.JAVA_SHORT, packedPos);
             MemorySegment rSeg = arena.allocate(ValueLayout.JAVA_INT, 4);
             int rc = (int) AQUIFER_REFRESH_DIST.invokeExact(
-                pSeg, rSeg, startX, startY, startZ, sizeX, sizeZ, x, y, z
+                pSeg, rSeg, startX, startY, startZ, sizeX, sizeZ, x, y, z, packedPos.length
             );
             if (rc == 0) {
                 MemorySegment.copy(rSeg, ValueLayout.JAVA_INT, 0, res, 0, 4);

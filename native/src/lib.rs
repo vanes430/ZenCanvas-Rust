@@ -3,6 +3,9 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(not(unix))]
+compile_error!("canvas_stream native layer requires Unix (Linux/macOS); Windows is not supported");
+
 mod region;
 mod noise;
 mod nbt;
@@ -25,8 +28,40 @@ pub(crate) fn note_trap(code: i32, msg: &str) {
 }
 
 pub(crate) fn clear_trap() {
-    LAST_TRAP_CODE.with(|c| *c.borrow_mut() = 0);
-    LAST_TRAP_MSG.with(|m| *m.borrow_mut() = CString::new("").unwrap());
+    let had_trap = LAST_TRAP_CODE.with(|c| {
+        let prev = *c.borrow();
+        if prev != 0 {
+            *c.borrow_mut() = 0;
+        }
+        prev != 0
+    });
+    if had_trap {
+        LAST_TRAP_MSG.with(|m| *m.borrow_mut() = CString::default());
+    }
+}
+
+/// Error code reported (and returned via `default`) when a panic is caught at the
+/// FFI boundary. Panics must never unwind across `extern "C"` (that aborts the JVM
+/// process on edition 2024); every export in `noise`/`nbt`/`region` goes through
+/// this guard. The no-panic path is a single `catch_unwind` + trap check.
+pub(crate) const CS_ERR_INTERNAL: i32 = -8;
+
+pub(crate) fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    clear_trap();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "native panic".to_string()
+            };
+            note_trap(CS_ERR_INTERNAL, &msg);
+            default
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

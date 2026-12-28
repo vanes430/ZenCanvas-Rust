@@ -7,14 +7,17 @@ ROOT=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:?usage: native/build.sh <output-dir>}
 mkdir -p "$OUT"
 
+FORGE=""
 if [ -n "${FORGE_BIN:-}" ]; then
   FORGE=$FORGE_BIN
 elif command -v forge >/dev/null 2>&1; then
   FORGE=$(command -v forge)
 elif [ -x "$HOME/.forge/bin/forge" ]; then
   FORGE="$HOME/.forge/bin/forge"
+elif command -v cargo >/dev/null 2>&1; then
+  FORGE="" # fall back to plain cargo below
 else
-  echo "native/build.sh: forge not found (install Forge or set FORGE_BIN)" >&2
+  echo "native/build.sh: forge not found (install Forge or set FORGE_BIN), and no cargo fallback available" >&2
   exit 1
 fi
 
@@ -23,7 +26,7 @@ uname_m=$(uname -m)
 case "$uname_s" in
   Linux)  os=linux ;;
   Darwin) os=macos ;;
-  MINGW*|MSYS*|CYGWIN*) os=windows ;;
+  MINGW*|MSYS*|CYGWIN*) echo "native/build.sh: Windows is not supported (native layer is Unix-only: Linux/macOS)" >&2; exit 1 ;;
   *) echo "native/build.sh: unsupported OS: $uname_s" >&2; exit 1 ;;
 esac
 case "$uname_m" in
@@ -32,9 +35,7 @@ case "$uname_m" in
   *) echo "native/build.sh: unsupported arch: $uname_m" >&2; exit 1 ;;
 esac
 
-if [ "$os" = "windows" ]; then
-  LIB=canvas_stream.dll
-elif [ "$os" = "macos" ]; then
+if [ "$os" = "macos" ]; then
   LIB=libcanvas_stream.dylib
 else
   LIB=libcanvas_stream.so
@@ -43,11 +44,15 @@ fi
 DEST="$OUT/$os-$arch"
 mkdir -p "$DEST"
 cd "$ROOT"
-"$FORGE" build --release
+if [ -n "$FORGE" ]; then
+  "$FORGE" build --release
+else
+  cargo build --release
+fi
 SRC="$ROOT/target/release/$LIB"
 if [ ! -f "$SRC" ]; then
   echo "native/build.sh: expected build artifact $SRC" >&2
   exit 1
 fi
 cp -f "$SRC" "$DEST/$LIB"
-echo "Built $DEST/$LIB (Rust/Forge)"
+echo "Built $DEST/$LIB (Rust)"

@@ -210,7 +210,8 @@ public final class CanvasStreamAbi implements AutoCloseable {
                 ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), CRITICAL);
+                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT), CRITICAL);
         cs_wg_biome_search_tree_calc_args = downcall(lookup, "cs_wg_biome_search_tree_calc_args",
             FunctionDescriptor.of(ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
@@ -876,11 +877,12 @@ public final class CanvasStreamAbi implements AutoCloseable {
         MemorySegment packed_pos, MemorySegment res,
         int start_x, int start_y, int start_z,
         int size_x, int size_z,
-        int x, int y, int z
+        int x, int y, int z,
+        int packed_pos_len
     ) {
         try {
             return (int) cs_wg_aquifer_refresh_dist.invokeExact(
-                packed_pos, res, start_x, start_y, start_z, size_x, size_z, x, y, z);
+                packed_pos, res, start_x, start_y, start_z, size_x, size_z, x, y, z, packed_pos_len);
         } catch (Throwable t) {
             throw rethrow("cs_wg_aquifer_refresh_dist", t);
         }
@@ -899,7 +901,7 @@ public final class CanvasStreamAbi implements AutoCloseable {
             MemorySegment resSeg = arena.allocate(ValueLayout.JAVA_INT, 4);
             int rc = cs_wg_aquifer_refresh_dist(
                 shorts(arena, packed_pos), resSeg,
-                start_x, start_y, start_z, size_x, size_z, x, y, z);
+                start_x, start_y, start_z, size_x, size_z, x, y, z, packed_pos.length);
             if (rc == CS_OK) {
                 MemorySegment.copy(resSeg, ValueLayout.JAVA_INT, 0L, res, 0, 4);
             }
