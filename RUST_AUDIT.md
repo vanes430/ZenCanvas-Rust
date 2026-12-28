@@ -2,7 +2,7 @@
 
 > **Scope**: `native/` (`canvas_stream` crate, Rust edition 2024), Java 25 Panama FFM bridges (`canvas-server/src/main/java/io/canvasmc/canvas/stream/`), dan build/CI pipeline (`native/build.sh`, `.github/workflows/build.yml`).
 > **Status Baseline**: `cargo test --offline` lulus (9/9), `cargo check --all-targets --offline` bersih tanpa warning.
-> **Status Perbaikan**: AUD-01 s/d AUD-10 dikerjakan di commit `85c15467`; temuan lanjutan **AUD-11 s/d AUD-14** dikerjakan di commit berikutnya (`packed_pos_len` disamakan ke `u32`/Opsi A, `regs`/`stack` jadi `MaybeUninit`, urutan step CI diperbaiki, dan `native/src/` dipecah jadi `region/`+`noise/`+`nbt/` multi-file dengan `CS_*` tersentralisasi di `lib.rs` — 32 simbol C ABI identik, `cargo test` 9/9 dan keempat smoke test Java lulus).
+> **Status Perbaikan**: AUD-01 s/d AUD-10 di commit `85c15467`; AUD-11 s/d AUD-14 di commit `392c3637`; **AUD-15/AUD-16** (tuning Zstd/cache via env + pledged src size, safe header rollback, auto-flush `.swp`, fsync parent dir) dikerjakan di commit berikutnya — `cargo test` 13/13, `native/build.sh` release sukses, keempat smoke test Java lulus (termasuk preset env Zstd level 3/window 17/cache 1 MiB/auto-flush off dan nilai env ekstrem yang ter-clamp).
 
 > **Keputusan AUD-10 (dead code)**: permukaan `nbt`/`DivineWorldgenNative`/`CanvasStreamAbi` tetap dipertahankan di ABI (belum disambungkan ke runtime server, hanya startup log + smoke). Setelah AUD-01/AUD-04 diperbaiki, keduanya aman dipakai; penyambungan ke runtime atau pemangkasan dari binary rilis dievaluasi saat ada pemakai nyata.
 
@@ -224,6 +224,8 @@ Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`,
 | [AUD-12](#aud-12) | **Critical** | `noise.rs` (`AUD-08`) | Rust UB: membentuk `&mut [f64]` dan `&mut [u32]` atas memori `scratch` yang uninitialized di `cs_wg_slice_eval` |
 | [AUD-13](#aud-13) | **Low** | `.github/workflows/build.yml` (`AUD-10`) | Step `Rust unit tests` & `Rust clippy` dijalankan sebelum step `Install Rust & Forge` |
 | [AUD-14](#aud-14) | **Refactor** | `native/src/*` | Pecah file monolitik (`noise.rs` 2.292 LOC, `region.rs` 1.759 LOC, `nbt.rs` 670 LOC) ke struktur multi-file yang ringkas |
+| [AUD-15](#aud-15) | **Tuning / Perf** | `region/zstd.rs`, `region/mod.rs`, `region/flush.rs` | Tuning & konfigurasi Zstd (`level`, `windowLog`, `pledgedSrcSize`) + batas cache memori per region (`LINEAR_MAX_CACHE_BYTES`) agar ringan CPU & RAM tapi tetap kecil |
+| [AUD-16](#aud-16) | **Medium / Reliability & Perf** | `region/flush.rs`, `region/linear.rs`, `region/io.rs` | Hardening `flush_locked` (restore header lama sebelum `ftruncate` saat `fsync` gagal), auto-flush `.swp` threshold, `clear_clean_cache()` + `drop(comp)` untuk cegah RAM spike, dan `fsync` parent dir setelah `rename` |
 
 ### <a id="aud-11"></a>AUD-11 — ABI Type Mismatch `packed_pos_len` (`usize` vs `JAVA_INT`) (`Critical`)
 
@@ -285,10 +287,59 @@ Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`,
   2. Pertahankan seluruh simbol `#[unsafe(no_mangle)] pub extern "C" fn` identik 100% agar tidak ada breaking change pada FFM bridge Java.
   3. Pertahankan semua unit test (bisa diletakkan di masing-masing submodul atau di `mod.rs`) dan pastikan `cargo test --offline` serta 4 smoke test Java lulus penuh.
 
+### <a id="aud-15"></a>AUD-15 — Tuning & Konfigurasi Zstd + Cache Memori B_LINEAR (`Tuning / Perf`)
+
+- **Lokasi**:
+  - `native/src/region/zstd.rs:111-113` (`compressionLevel=1`, `windowLog=18`, `checksumFlag=1`)
+  - `native/src/region/mod.rs:38` (`LINEAR_MAX_CACHE_BYTES = 4_194_304`)
+  - `native/src/region/flush.rs` (`encode_bucket`, compaction threshold `live + live / 4 + 1_048_576`)
+- **Masalah**:
+  1. `LINEAR_MAX_CACHE_BYTES = 4 MiB` berlaku **per region file yang terbuka**. Pada server multiplayer / Folia dengan 200–500 region terbuka bersamaan, total off-heap RSS untuk cache bucket uncompressed bisa mencapai **800 MiB – 2 GiB**.
+  2. Parameter Zstd (`level=1`, `windowLog=18`) dan batas cache belum configurable, sehingga operator tidak bisa memilih profil sesuai kebutuhan CPU/RAM/disk.
+  3. `encode_bucket` belum memanggil `ZSTD_CCtx_setPledgedSrcSize(cctx, raw_len)`, sehingga Zstd tidak menyesuaikan ukuran tabel hash internal untuk bucket kecil (tetap menyentuh memori sebesar window penuh).
+- **Rencana Perbaikan**:
+  1. **Turunkan default cache per region**: Ubah default `LINEAR_MAX_CACHE_BYTES` dari `4 MiB` menjadi **`1 MiB` – `2 MiB`** (misal `2_097_152` atau `1_048_576`) untuk memangkas off-heap RSS secara signifikan dengan dampak CPU minimal (dekompresi Zstd ~1+ GB/s).
+  2. **Pledged source size**: Resolve simbol `ZSTD_CCtx_setPledgedSrcSize` (opsional, fallback aman bila tidak ada) dan panggil dengan `raw_len` sebelum encode setiap bucket di `flush.rs`.
+  3. **Ekspos konfigurasi lewat env var (di-cache via `OnceLock`, dengan batas clamp aman)**:
+     - `CANVAS_REGION_ZSTD_LEVEL` (default `1`, clamp `-5..=9`; `-1` untuk fast mode paling ringan CPU, `1` balanced, `3` compact disk).
+     - `CANVAS_REGION_ZSTD_WINDOW_LOG` (default `18` [256 KiB], clamp `15..=20`; `17` [128 KiB] untuk RAM thread Zstd lebih hemat ~50%).
+     - `CANVAS_REGION_CACHE_BYTES` (default `2_097_152` [2 MiB] atau `1_048_576` [1 MiB], clamp `0..=16_777_216`).
+     - Pertahankan `ZSTD_c_checksumFlag = 1` selalu aktif (overhead <1%, penting untuk integritas data).
+  4. **Referensi Preset**:
+
+     | Preset | `CANVAS_REGION_ZSTD_LEVEL` | `CANVAS_REGION_ZSTD_WINDOW_LOG` | `CANVAS_REGION_CACHE_BYTES` | Karakteristik |
+     |---|---:|---:|---:|---|
+     | **Ultra-Light (CPU + RAM)** | `-1` | `17` (128 KiB) | `1048576` (1 MiB) | CPU & RAM paling ringan, file ~5–10% lebih besar dari lv 1 |
+     | **Balanced (Default)** | `1` | `18` (256 KiB) | `1048576`–`2097152` (1–2 MiB) | Seimbang: RSS jauh lebih hemat dari 4 MiB, CPU ringan, file kecil |
+     | **Compact Disk** | `3` | `18` (256 KiB) | `1048576` (1 MiB) | File terkecil (~5–10% lebih kecil dari lv 1), CPU flush ~1.5–2x |
+
+### <a id="aud-16"></a>AUD-16 — Hardening Flush Region & Pencegahan RAM/I/O Spike (`Medium / Reliability & Perf`)
+
+- **Lokasi**:
+  - `native/src/region/flush.rs:126-205` (`flush_locked`, `rollback_flush`)
+  - `native/src/region/flush.rs:305-315` (`compact_locked`)
+  - `native/src/region/linear.rs:106-133` (`ensure_loaded_with`), `put_locked`
+- **Masalah**:
+  1. **Rollback header saat `fsync` gagal (`flush.rs:194-202`)**: Jika `pwrite_slice(file, &hdr, 0)` sukses menulis header baru ke page cache lalu `fsync_file(file)` gagal, `rollback_flush` langsung memanggil `ftruncate_file(file, start_file_size)` tanpa menulis ulang header lama (`saved_*`) ke offset 0. Header on-disk bisa menunjuk ke offset yang sudah terpotong (`file_size`).
+  2. **Akumulasi `.swp` & spike serentak**: `put_locked` terus append ke `.swp` hingga Java memanggil `flush()`/`close()`. Jika region aktif lama, `.swp` bisa membengkak puluhan MB dan 16 bucket sekaligus dirty, menyebabkan spike CPU, RAM, dan durasi lock mutex saat save-all/shutdown.
+  3. **Peak RAM belum minimal saat flush/decompress**:
+     - `flush_locked` hanya memanggil `r.clear_clean_cache()` saat `!any_dirty`; bucket *clean* yang masih di cache tetap bertahan di RAM sepanjang loop flush.
+     - Di `ensure_loaded_with`, buffer `comp: Vec<u8>` masih hidup sampai akhir fungsi padahal tidak dipakai lagi setelah `zstd_decompress(...)`.
+  4. **Durabilitas `rename` pada compaction (`flush.rs:305-315`)**: `compact_locked` belum melakukan `fsync` pada parent directory setelah `rename_path(&tmp_path, &r.path)`.
+- **Rencana Perbaikan**:
+  1. **Safe header rollback**: Jika `pwrite_slice(file, &hdr, 0)` sempat dipanggil lalu gagal / `fsync_file(file)` gagal, tulis ulang header lama (`saved_offsets`, `saved_comp_lens`, `saved_raw_lens`) ke offset 0 dan `fsync` (best-effort) **sebelum** `ftruncate_file(file, start_file_size)`.
+  2. **Auto-flush threshold pada `.swp`**: Di `put_locked`, setelah append selesai, cek `r.swap_size >= swp_flush_bytes()` (default `4_194_304` [4 MiB] atau `8_388_608` [8 MiB], configurable via `CANVAS_REGION_SWP_FLUSH_BYTES`, `0` untuk menonaktifkan). Jika terlewati, langsung jalankan `flush_locked(r)` agar flush tersebar merata (1–3 bucket per flush, durasi lock pendek).
+  3. **Minimalkan peak RAM saat flush/load**:
+     - Panggil `r.clear_clean_cache()` di awal `flush_locked` juga saat `any_dirty == true` (sebelum loop encode).
+     - Panggil `drop(comp);` tepat setelah `zstd_decompress(...)` di `ensure_loaded_with`.
+  4. **Durabilitas compaction**: Tambahkan helper `fsync_parent_dir(path: &str)` di `region/io.rs` dan panggil setelah `rename_path(&tmp_path, &r.path)` sukses di `compact_locked`.
+
 ### Checklist Follow-up
 
 - [x] Fix `AUD-11`: Samakan tipe ABI `packed_pos_len` (`u32` di Rust atau `JAVA_LONG` di Java FFM).
 - [x] Fix `AUD-12`: Gunakan `&mut [MaybeUninit<f64>]` dan `&mut [MaybeUninit<u32>]` untuk `regs` & `stack` di `cs_wg_slice_eval` / `eval_tape`.
 - [x] Fix `AUD-13`: Pindahkan step `Rust unit tests` & `Rust clippy` di `.github/workflows/build.yml` setelah `Install Rust & Forge`.
 - [x] Fix `AUD-14`: Pecah `region.rs`, `noise.rs`, dan `nbt.rs` ke struktur multi-file di atas + sentralisasi `CS_OK`/`CS_ERR_*` di `lib.rs`.
+- [x] Fix `AUD-15`: Turunkan default `LINEAR_MAX_CACHE_BYTES`, tambah `ZSTD_CCtx_setPledgedSrcSize`, dan ekspos env var `CANVAS_REGION_ZSTD_LEVEL`, `CANVAS_REGION_ZSTD_WINDOW_LOG`, `CANVAS_REGION_CACHE_BYTES` (dengan clamp aman + unit test).
+- [x] Fix `AUD-16`: Pulihkan header lama sebelum `ftruncate` saat rollback flush, tambah auto-flush `.swp` threshold (`CANVAS_REGION_SWP_FLUSH_BYTES`), panggil `clear_clean_cache()` di awal flush + `drop(comp)` setelah decompress, dan `fsync` parent dir setelah `rename` di `compact_locked` (+ unit test).
 - [x] Verifikasi ulang: `cargo test --offline`, `native/build.sh`, dan 4 smoke test Java.

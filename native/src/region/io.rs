@@ -88,6 +88,20 @@ pub(crate) fn rename_path(from: &str, to: &str) -> bool {
     std::fs::rename(from, to).is_ok()
 }
 
+/// fsync the parent directory of `path` (or `.` when there is none) so a preceding
+/// rename/unlink in that directory is durable. Best-effort: returns success.
+pub(crate) fn fsync_parent_dir(path: &str) -> bool {
+    let parent = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    match OpenOptions::new().read(true).open(&parent) {
+        Ok(dir) => fsync_file(&dir),
+        Err(_) => false,
+    }
+}
+
 pub(crate) fn pread_slice(file: &File, buf: &mut [u8], off: u64) -> Result<u64, ()> {
     let total = buf.len();
     let mut done: usize = 0;

@@ -84,7 +84,7 @@ impl LinearRegion {
         }
 
         let cached_bytes: usize = self.bucket_data.iter().map(Vec::len).sum();
-        if cached_bytes > LINEAR_MAX_CACHE_BYTES {
+        if cached_bytes > region_cache_bytes() {
             self.clear_clean_cache();
         }
 
@@ -134,6 +134,7 @@ impl LinearRegion {
             Some(r) if r.len() as u64 == raw_len => r,
             _ => return CS_ERR_CORRUPT,
         };
+        drop(comp);
 
         // First pass validates the bucket structure without mutating region state.
         let mut slens = [0u32; LINEAR_SLOTS_PER_BUCKET];
@@ -350,6 +351,13 @@ pub(crate) fn put_locked(r: &mut LinearRegion, x: i32, z: i32, data: &[u8]) -> i
     r.slot_ver[idx] = ver;
     r.in_swap[idx] = if payload_len == 0 { 2 } else { 1 };
     r.dirty[bucket as usize] = 1;
+    // Spread flush cost over time instead of one save-all spike: once the journal
+    // grows past the threshold, commit it now. A failed auto-flush (e.g. oversized
+    // bucket) leaves the journal intact and readable, so preserve put semantics.
+    let threshold = swp_flush_bytes();
+    if threshold > 0 && r.swap_size >= threshold as u64 {
+        let _ = flush_locked(r);
+    }
     CS_OK
 }
 

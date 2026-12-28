@@ -36,6 +36,10 @@ pub(crate) fn encode_bucket(
     if !enc.reset() {
         return CS_ERR_IO;
     }
+    // Let Zstd size its internal tables for this bucket instead of the full window.
+    if !enc.set_pledged_src_size(r.bucket_raw_len(bucket)) {
+        return CS_ERR_IO;
+    }
     let mut raw_len: u64 = 0;
     for s in 0..LINEAR_SLOTS_PER_BUCKET {
         let idx = bucket * LINEAR_SLOTS_PER_BUCKET + s;
@@ -110,7 +114,23 @@ pub(crate) fn rollback_flush(
     r.file_size = start_file_size;
     if touched_master {
         if let Some(file) = r.file.as_ref() {
-            let _ = ftruncate_file(file, start_file_size);
+            // If the new header was already (partially) written to offset 0, restore the
+            // saved header first; otherwise it could point past the truncated EOF.
+            // Best-effort: the .swp journal is left intact and replays dirty buckets.
+            let mut hdr = [0u8; 512];
+            put_le32(&mut hdr, 0, LINEAR_MAGIC);
+            put_le32(&mut hdr, 4, LINEAR_VERSION);
+            for b in 0..LINEAR_BUCKETS {
+                let base = 16 + b * 16;
+                put_le64(&mut hdr, base, saved_offsets[b]);
+                put_le32(&mut hdr, base + 8, saved_comp_lens[b]);
+                put_le32(&mut hdr, base + 12, saved_raw_lens[b]);
+            }
+            let _ = pwrite_slice(file, &hdr, 0);
+            let _ = fsync_file(file);
+            if ftruncate_file(file, start_file_size) {
+                let _ = fsync_file(file);
+            }
         }
     }
     for b in 0..LINEAR_BUCKETS {
@@ -129,6 +149,8 @@ pub(crate) fn flush_locked(r: &mut LinearRegion) -> i32 {
         return CS_OK;
     }
 
+    // Drop clean cached buckets up front so flush peak RAM only covers dirty buckets.
+    r.clear_clean_cache();
     let Some(z) = get_zstd() else {
         return CS_ERR_IO;
     };
@@ -311,6 +333,8 @@ pub(crate) fn compact_locked(r: &mut LinearRegion) -> bool {
         unlink_quiet(&tmp_path);
         return false;
     }
+    // Persist the rename itself so a crash cannot resurrect the pre-compaction path.
+    let _ = fsync_parent_dir(&r.path);
     r.offsets = new_offsets;
     r.file_size = new_off;
     true

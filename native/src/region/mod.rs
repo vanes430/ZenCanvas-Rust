@@ -35,7 +35,7 @@ const LINEAR_BUCKETS: usize = 16;
 const LINEAR_SLOTS_PER_BUCKET: usize = 64;
 const LINEAR_SLOT_COUNT: usize = 1024;
 const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456;
-const LINEAR_MAX_CACHE_BYTES: usize = 4_194_304;
+const LINEAR_DEFAULT_CACHE_BYTES: usize = 2_097_152;
 const LINEAR_SWAP_MAGIC: u32 = 0x3150_5753;
 const LINEAR_SWAP_HDR: u64 = 16;
 
@@ -43,6 +43,54 @@ const LINEAR_HANDLE_TAG: u64 = 0x8000_0000_0000_0000;
 const LINEAR_HANDLE_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 
 const O_DSYNC_VALUE: c_int = libc::O_DSYNC;
+
+/// Parse an optional env value into a clamped i64 (pure helper for testing).
+fn parse_clamped_i64(value: Option<String>, default: i64, min: i64, max: i64) -> i64 {
+    let parsed = value
+        .as_deref()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(default);
+    parsed.clamp(min, max)
+}
+
+fn env_clamped_i64(name: &str, default: i64, min: i64, max: i64) -> i64 {
+    parse_clamped_i64(std::env::var(name).ok(), default, min, max)
+}
+
+/// Zstd compression level (`CANVAS_REGION_ZSTD_LEVEL`, default 1, clamp -5..=9).
+pub(crate) fn zstd_level() -> i32 {
+    static VALUE: OnceLock<i32> = OnceLock::new();
+    *VALUE.get_or_init(|| env_clamped_i64("CANVAS_REGION_ZSTD_LEVEL", 1, -5, 9) as i32)
+}
+
+/// Zstd window log (`CANVAS_REGION_ZSTD_WINDOW_LOG`, default 18, clamp 15..=20).
+pub(crate) fn zstd_window_log() -> i32 {
+    static VALUE: OnceLock<i32> = OnceLock::new();
+    *VALUE.get_or_init(|| env_clamped_i64("CANVAS_REGION_ZSTD_WINDOW_LOG", 18, 15, 20) as i32)
+}
+
+/// Per-region uncompressed bucket cache cap in bytes
+/// (`CANVAS_REGION_CACHE_BYTES`, default 2 MiB, clamp 0..=16 MiB).
+pub(crate) fn region_cache_bytes() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        env_clamped_i64(
+            "CANVAS_REGION_CACHE_BYTES",
+            LINEAR_DEFAULT_CACHE_BYTES as i64,
+            0,
+            16_777_216,
+        ) as usize
+    })
+}
+
+/// Journal auto-flush threshold in bytes
+/// (`CANVAS_REGION_SWP_FLUSH_BYTES`, default 4 MiB, clamp 0..=256 MiB; 0 disables).
+pub(crate) fn swp_flush_bytes() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        env_clamped_i64("CANVAS_REGION_SWP_FLUSH_BYTES", 4_194_304, 0, 268_435_456) as usize
+    })
+}
 
 
 mod flush;
@@ -454,6 +502,124 @@ mod tests {
         assert_eq!(cs_region_clear(h, 0, 31), CS_OK);
 
         let _ = cs_region_close(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_config_parse_clamped() {
+        assert_eq!(parse_clamped_i64(None, 1, -5, 9), 1);
+        assert_eq!(parse_clamped_i64(Some("3".into()), 1, -5, 9), 3);
+        assert_eq!(parse_clamped_i64(Some("99".into()), 1, -5, 9), 9);
+        assert_eq!(parse_clamped_i64(Some("-99".into()), 1, -5, 9), -5);
+        assert_eq!(parse_clamped_i64(Some("garbage".into()), 18, 15, 20), 18);
+        assert_eq!(parse_clamped_i64(Some(" 17 ".into()), 18, 15, 20), 17);
+        assert_eq!(parse_clamped_i64(Some("99999999".into()), 2_097_152, 0, 16_777_216), 16_777_216);
+        assert_eq!(parse_clamped_i64(Some("-1".into()), 2_097_152, 0, 16_777_216), 0);
+        // Defaults (no env override in test process): balanced profile.
+        assert_eq!(zstd_level(), 1);
+        assert_eq!(zstd_window_log(), 18);
+        assert_eq!(region_cache_bytes(), 2_097_152);
+        assert_eq!(swp_flush_bytes(), 4_194_304);
+    }
+
+    #[test]
+    fn rollback_flush_restores_saved_header_before_truncate() {
+        let dir = std::env::temp_dir().join(format!("cs_region_rollback_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("r.0.0.b_linear");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.swp", path.display()));
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let h = cs_region_open_linear(c_path.as_ptr(), c_dir.as_ptr(), 0, 3);
+        assert_ne!(h, 0);
+        let payload = b"rollback-header-payload";
+        let mut record = vec![0u8; 5 + payload.len()];
+        record[4] = 3;
+        record[5..].copy_from_slice(payload);
+        assert_eq!(cs_region_put(h, 0, 0, record.as_ptr(), record.len()), CS_OK);
+        assert_eq!(cs_region_flush(h), CS_OK);
+        assert_eq!(cs_region_close(h), CS_OK);
+
+        let mut r = open_linear_impl(path.to_str().unwrap().to_string(), dir.to_str().unwrap().to_string(), false, 3).unwrap();
+        let saved_offsets = r.offsets;
+        let saved_comp = r.comp_lens;
+        let saved_raw = r.raw_lens;
+        let saved_size = r.file_size;
+        assert!(saved_size > LINEAR_HEADER_BYTES);
+        // Simulate a failed flush: garbage header written at 0 and junk appended at EOF.
+        {
+            let file = r.file.as_ref().unwrap();
+            pwrite_slice(file, &[0xEEu8; 512], 0).unwrap();
+            pwrite_slice(file, b"appended-junk", saved_size).unwrap();
+            r.file_size = saved_size + 13;
+            r.offsets[0] = 999_999;
+        }
+        rollback_flush(&mut r, saved_offsets, saved_comp, saved_raw, saved_size, true);
+        assert_eq!(r.file_size, saved_size);
+        assert_eq!(r.offsets, saved_offsets);
+        // On-disk header must again encode the saved (pre-flush) bucket table.
+        let mut hdr = [0u8; 512];
+        let file = r.file.as_ref().unwrap();
+        assert_eq!(pread_slice(file, &mut hdr, 0).unwrap(), 512);
+        assert_eq!(le32(&hdr, 0), LINEAR_MAGIC);
+        assert_eq!(le64(&hdr, 16), saved_offsets[0]);
+        assert_eq!(le32(&hdr, 16 + 8), saved_comp[0]);
+        assert_eq!(le32(&hdr, 16 + 12), saved_raw[0]);
+        assert_eq!(file_size(file), Some(saved_size));
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_auto_flushes_past_swp_threshold() {
+        let dir = std::env::temp_dir().join(format!("cs_region_autoflush_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("r.0.0.b_linear");
+        let swap = format!("{}.swp", path.display());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&swap);
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let h = cs_region_open_linear(c_path.as_ptr(), c_dir.as_ptr(), 0, 3);
+        assert_ne!(h, 0);
+
+        let make_record = |byte: u8, payload_len: usize| {
+            let mut rec = vec![byte; payload_len + 5];
+            rec[4] = 3;
+            rec
+        };
+        let r1 = make_record(0xA1, 3 * 1024 * 1024);
+        assert_eq!(cs_region_put(h, 0, 0, r1.as_ptr(), r1.len()), CS_OK);
+        assert!(std::fs::metadata(&swap).unwrap().len() > 0);
+        let r2 = make_record(0xB2, 3 * 1024 * 1024);
+        assert_eq!(cs_region_put(h, 1, 0, r2.as_ptr(), r2.len()), CS_OK);
+        // Second put crosses the 4 MiB default threshold: journal must have been flushed.
+        assert_eq!(std::fs::metadata(&swap).unwrap().len(), 0);
+        let mut out_len = 0usize;
+        let mut out_ver = 0u8;
+        let mut out_ext = 0i32;
+        assert_eq!(
+            cs_region_get(h, 1, 0, std::ptr::null_mut(), 0, &mut out_len, &mut out_ver, &mut out_ext),
+            CS_ERR_TOO_LARGE
+        );
+        let mut buf = vec![0u8; out_len];
+        assert_eq!(
+            cs_region_get(h, 1, 0, buf.as_mut_ptr(), buf.len(), &mut out_len, &mut out_ver, &mut out_ext),
+            CS_OK
+        );
+        assert!(buf.iter().all(|&b| b == 0xB2));
+        assert_eq!(cs_region_close(h), CS_OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fsync_parent_dir_succeeds_for_temp_file() {
+        let dir = std::env::temp_dir().join(format!("cs_region_dirsync_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("r.9.9.b_linear");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(fsync_parent_dir(path.to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

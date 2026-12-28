@@ -9,6 +9,7 @@ type ZstdCreateCCtx = unsafe extern "C" fn() -> *mut c_void;
 type ZstdFreeCCtx = unsafe extern "C" fn(*mut c_void) -> usize;
 type ZstdCCtxSetParameter = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> usize;
 type ZstdCCtxReset = unsafe extern "C" fn(*mut c_void, c_int) -> usize;
+type ZstdCCtxSetPledgedSrcSize = unsafe extern "C" fn(*mut c_void, u64) -> usize;
 type ZstdCompressStream2 =
     unsafe extern "C" fn(*mut c_void, *mut ZstdOutBuffer, *mut ZstdInBuffer, c_int) -> usize;
 type ZstdCreateDStream = unsafe extern "C" fn() -> *mut c_void;
@@ -38,6 +39,7 @@ pub(crate) struct Zstd {
     pub(crate) free_cctx: ZstdFreeCCtx,
     pub(crate) cctx_set_parameter: ZstdCCtxSetParameter,
     pub(crate) cctx_reset: ZstdCCtxReset,
+    pub(crate) cctx_set_pledged_src_size: Option<ZstdCCtxSetPledgedSrcSize>,
     pub(crate) compress_stream2: ZstdCompressStream2,
     pub(crate) create_dstream: ZstdCreateDStream,
     pub(crate) free_dstream: ZstdFreeDStream,
@@ -70,6 +72,16 @@ pub(crate) fn load_zstd() -> Option<Zstd> {
         if handle.is_null() {
             return None;
         }
+        macro_rules! load_sym_opt {
+            ($name:literal, $ty:ty) => {{
+                let p = libc::dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, $ty>(p))
+                }
+            }};
+        }
         macro_rules! load_sym {
             ($name:literal, $ty:ty) => {{
                 let p = libc::dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
@@ -85,6 +97,7 @@ pub(crate) fn load_zstd() -> Option<Zstd> {
             free_cctx: load_sym!("ZSTD_freeCCtx", ZstdFreeCCtx),
             cctx_set_parameter: load_sym!("ZSTD_CCtx_setParameter", ZstdCCtxSetParameter),
             cctx_reset: load_sym!("ZSTD_CCtx_reset", ZstdCCtxReset),
+            cctx_set_pledged_src_size: load_sym_opt!("ZSTD_CCtx_setPledgedSrcSize", ZstdCCtxSetPledgedSrcSize),
             compress_stream2: load_sym!("ZSTD_compressStream2", ZstdCompressStream2),
             create_dstream: load_sym!("ZSTD_createDStream", ZstdCreateDStream),
             free_dstream: load_sym!("ZSTD_freeDStream", ZstdFreeDStream),
@@ -108,9 +121,9 @@ impl Encoder {
         if cctx.is_null() {
             return None;
         }
-        // ZSTD_c_compressionLevel=100 (level 1 for fast live chunk saves),
-        // ZSTD_c_windowLog=101 (18), ZSTD_c_checksumFlag=201 (enabled).
-        for (param, value) in [(100, 1), (101, 18), (201, 1)] {
+        // ZSTD_c_compressionLevel=100, ZSTD_c_windowLog=101 (configurable via env,
+        // clamped in region::zstd_level/zstd_window_log), ZSTD_c_checksumFlag=201 (always on).
+        for (param, value) in [(100, zstd_level()), (101, zstd_window_log()), (201, 1)] {
             // SAFETY: `cctx` is a valid non-null `ZSTD_CCtx*` owned by this constructor.
             let is_err = unsafe {
                 let rc = (z.cctx_set_parameter)(cctx, param, value);
@@ -136,6 +149,18 @@ impl Encoder {
         // SAFETY: `self.cctx` is a valid `ZSTD_CCtx*` exclusively owned by `&mut self`.
         unsafe {
             let rc = (self.z.cctx_reset)(self.cctx, 1);
+            (self.z.is_error)(rc) == 0
+        }
+    }
+
+    pub(crate) fn set_pledged_src_size(&mut self, raw_len: u64) -> bool {
+        let Some(set_pledged) = self.z.cctx_set_pledged_src_size else {
+            return true;
+        };
+        // SAFETY: `self.cctx` is a valid non-null `ZSTD_CCtx*` exclusively owned by `&mut self`;
+        // called after `reset` and before feeding this frame's input.
+        unsafe {
+            let rc = set_pledged(self.cctx, raw_len);
             (self.z.is_error)(rc) == 0
         }
     }
