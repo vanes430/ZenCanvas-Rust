@@ -1336,16 +1336,15 @@ pub extern "C" fn cs_wg_slice_eval(
 
     // SAFETY: `aligned_ptr` is 8-byte aligned within `scratch` with at least `count * 16` bytes
     // available, partitioned into three disjoint regions: `regs` (count * 8), `stamp` (count * 4),
-    // and `stack` (count * 4). `out` is valid for `n_usize` f64 writes.
-    let (regs, stamp, stack, out_slice) = unsafe {
+    // and `stack` (count * 4). Scratch may be uninitialized, so it is zeroed before slicing.
+    let (regs, stamp, stack) = unsafe {
         let aligned_ptr = scratch.add(pad);
+        std::ptr::write_bytes(aligned_ptr, 0, need);
         let regs = std::slice::from_raw_parts_mut(aligned_ptr as *mut f64, count);
         let stamp = std::slice::from_raw_parts_mut(aligned_ptr.add(count * 8) as *mut u32, count);
         let stack = std::slice::from_raw_parts_mut(aligned_ptr.add(count * 12) as *mut u32, count);
-        let out_slice = std::slice::from_raw_parts_mut(out, n_usize);
-        (regs, stamp, stack, out_slice)
+        (regs, stamp, stack)
     };
-    stamp.fill(0);
 
     let quart_x = block_x >> 2;
     let quart_z = block_z >> 2;
@@ -1363,7 +1362,7 @@ pub extern "C" fn cs_wg_slice_eval(
         err: CS_OK,
     };
 
-    for (yi, dst) in out_slice.iter_mut().enumerate() {
+    for yi in 0..n_usize {
         ctx.block_y = (y0 as u32).wrapping_add((yi as u32).wrapping_mul(dy as u32)) as i32;
         ctx.generation = (yi as u32) + 1;
         ctx.err = CS_OK;
@@ -1371,7 +1370,8 @@ pub extern "C" fn cs_wg_slice_eval(
         if ctx.err != CS_OK {
             return ctx.err;
         }
-        *dst = v;
+        // SAFETY: `out` is valid for `n_usize` f64 writes and may be uninitialized.
+        unsafe { out.add(yi).write(v) };
     }
     CS_OK
 }
@@ -1413,20 +1413,22 @@ pub extern "C" fn cs_wg_improved_batch(
     {
         return CS_ERR_INVALID_ARG;
     }
-    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
-    let (xs, ys, zs, y_scales, y_fudges, outs) = unsafe {
+    // SAFETY: Caller guarantees each input buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs, y_scales, y_fudges) = unsafe {
         (
             std::slice::from_raw_parts(x, n),
             std::slice::from_raw_parts(y, n),
             std::slice::from_raw_parts(z, n),
             std::slice::from_raw_parts(y_scale, n),
             std::slice::from_raw_parts(y_fudge, n),
-            std::slice::from_raw_parts_mut(out, n),
         )
     };
     let imp = &bank_arc.improved[id as usize];
     for i in 0..n {
-        outs[i] = improved_noise(imp, xs[i], ys[i], zs[i], y_scales[i], y_fudges[i]);
+        let v = improved_noise(imp, xs[i], ys[i], zs[i], y_scales[i], y_fudges[i]);
+        // SAFETY: Caller guarantees `out` is valid and aligned for `n` f64 writes; the
+        // buffer may be uninitialized, so write through the raw pointer.
+        unsafe { out.add(i).write(v) };
     }
     CS_OK
 }
@@ -1462,18 +1464,20 @@ pub extern "C" fn cs_wg_perlin_batch(
     {
         return CS_ERR_INVALID_ARG;
     }
-    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
-    let (xs, ys, zs, outs) = unsafe {
+    // SAFETY: Caller guarantees each input buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs) = unsafe {
         (
             std::slice::from_raw_parts(x, n),
             std::slice::from_raw_parts(y, n),
             std::slice::from_raw_parts(z, n),
-            std::slice::from_raw_parts_mut(out, n),
         )
     };
     let p = &bank_arc.perlin[id as usize];
     for i in 0..n {
-        outs[i] = perlin_get_value(p, xs[i], ys[i], zs[i]);
+        let v = perlin_get_value(p, xs[i], ys[i], zs[i]);
+        // SAFETY: Caller guarantees `out` is valid and aligned for `n` f64 writes; the
+        // buffer may be uninitialized, so write through the raw pointer.
+        unsafe { out.add(i).write(v) };
     }
     CS_OK
 }
@@ -1509,18 +1513,20 @@ pub extern "C" fn cs_wg_normal_batch(
     {
         return CS_ERR_INVALID_ARG;
     }
-    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
-    let (xs, ys, zs, outs) = unsafe {
+    // SAFETY: Caller guarantees each input buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs) = unsafe {
         (
             std::slice::from_raw_parts(x, n),
             std::slice::from_raw_parts(y, n),
             std::slice::from_raw_parts(z, n),
-            std::slice::from_raw_parts_mut(out, n),
         )
     };
     let normal = &bank_arc.normal[id as usize];
     for i in 0..n {
-        outs[i] = normal_get_value(normal, xs[i], ys[i], zs[i]);
+        let v = normal_get_value(normal, xs[i], ys[i], zs[i]);
+        // SAFETY: Caller guarantees `out` is valid and aligned for `n` f64 writes; the
+        // buffer may be uninitialized, so write through the raw pointer.
+        unsafe { out.add(i).write(v) };
     }
     CS_OK
 }
@@ -1556,18 +1562,20 @@ pub extern "C" fn cs_wg_blended_batch(
     {
         return CS_ERR_INVALID_ARG;
     }
-    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
-    let (xs, ys, zs, outs) = unsafe {
+    // SAFETY: Caller guarantees each input buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs) = unsafe {
         (
             std::slice::from_raw_parts(block_x, n),
             std::slice::from_raw_parts(block_y, n),
             std::slice::from_raw_parts(block_z, n),
-            std::slice::from_raw_parts_mut(out, n),
         )
     };
     let b = &bank_arc.blended[id as usize];
     for i in 0..n {
-        outs[i] = blended_compute(b, xs[i], ys[i], zs[i]);
+        let v = blended_compute(b, xs[i], ys[i], zs[i]);
+        // SAFETY: Caller guarantees `out` is valid and aligned for `n` f64 writes; the
+        // buffer may be uninitialized, so write through the raw pointer.
+        unsafe { out.add(i).write(v) };
     }
     CS_OK
 }
@@ -1686,25 +1694,26 @@ pub extern "C" fn cs_wg_biome_access_batch(
     }
     // SAFETY: Using byte slices avoids alignment assumptions on caller buffers; caller
     // guarantees each buffer has at least `n * 4` valid bytes.
-    let (xb, yb, zb, ob) = unsafe {
+    let (xb, yb, zb) = unsafe {
         (
             std::slice::from_raw_parts(xs as *const u8, byte_len),
             std::slice::from_raw_parts(ys as *const u8, byte_len),
             std::slice::from_raw_parts(zs as *const u8, byte_len),
-            std::slice::from_raw_parts_mut(out as *mut u8, byte_len),
         )
     };
-    for (((xc, yc), zc), oc) in xb
+    for (i, ((xc, yc), zc)) in xb
         .chunks_exact(4)
         .zip(yb.chunks_exact(4))
         .zip(zb.chunks_exact(4))
-        .zip(ob.chunks_exact_mut(4))
+        .enumerate()
     {
         let x = i32::from_ne_bytes([xc[0], xc[1], xc[2], xc[3]]);
         let y = i32::from_ne_bytes([yc[0], yc[1], yc[2], yc[3]]);
         let z = i32::from_ne_bytes([zc[0], zc[1], zc[2], zc[3]]);
         let res = biome_access_sample(seed, x, y, z);
-        oc.copy_from_slice(&res.to_ne_bytes());
+        // SAFETY: Caller guarantees `out` has `n * 4` writable bytes; it may be unaligned
+        // and uninitialized, so write through the raw pointer.
+        unsafe { out.add(i).write_unaligned(res) };
     }
     0
 }
@@ -1807,12 +1816,14 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
         i += 1;
     }
 
-    // SAFETY: Caller guarantees `res` points to at least 4 writable `u32` elements (16 bytes).
-    let res_bytes = unsafe { std::slice::from_raw_parts_mut(res as *mut u8, 16) };
-    res_bytes[0..4].copy_from_slice(&a.to_ne_bytes());
-    res_bytes[4..8].copy_from_slice(&b.to_ne_bytes());
-    res_bytes[8..12].copy_from_slice(&c.to_ne_bytes());
-    res_bytes[12..16].copy_from_slice(&d.to_ne_bytes());
+    // SAFETY: Caller guarantees `res` points to at least 4 writable `u32` elements (16 bytes);
+    // it may be unaligned and uninitialized, so write through the raw pointer.
+    unsafe {
+        res.write_unaligned(a);
+        res.add(1).write_unaligned(b);
+        res.add(2).write_unaligned(c);
+        res.add(3).write_unaligned(d);
+    }
     0
 }
 
@@ -2008,10 +2019,11 @@ mod tests {
 
         let scratch_len = cs_wg_program_scratch_bytes(prog);
         assert!(scratch_len >= 5 * 16 + 8);
-        // Deliberately pass a 1-byte-unaligned scratch pointer to exercise alignment padding
-        let mut scratch_backing = vec![0u8; scratch_len + 1];
+        // Deliberately pass a 1-byte-unaligned, uninitialized scratch pointer to exercise
+        // alignment padding; output is uninitialized as well.
+        let mut scratch_backing: Vec<u8> = Vec::with_capacity(scratch_len + 1);
         let flat_caches = [1.0f64, 3.0, 5.0, 7.0]; // 2x2 flat cache
-        let mut out = [0.0f64; 3];
+        let mut out = [std::mem::MaybeUninit::<f64>::uninit(); 3];
 
         // block_x=4 -> quart_x=1, block_z=4 -> quart_z=1, first_noise=0 -> idx = 1*2 + 1 = 3 -> 7.0
         let rc = cs_wg_slice_eval(
@@ -2026,12 +2038,14 @@ mod tests {
             4,
             0,
             5,
-            out.as_mut_ptr(),
+            out.as_mut_ptr().cast::<f64>(),
             3,
-            scratch_backing[1..].as_mut_ptr(),
+            scratch_backing.as_mut_ptr().wrapping_add(1),
             scratch_len,
         );
         assert_eq!(rc, CS_OK);
+        // SAFETY: slice_eval wrote all 3 outputs.
+        let out = out.map(|v| unsafe { v.assume_init() });
         // y=0 -> 2.5 * (7 + 0) = 17.5; y=5 -> 2.5 * (7 + 5) = 30.0; y=10 -> 2.5 * (7 + 10) = 42.5
         assert_eq!(out, [17.5, 30.0, 42.5]);
 
@@ -2045,16 +2059,18 @@ mod tests {
         let xs = [0i32, -5, 17, 1024];
         let ys = [64i32, -32, 128, 0];
         let zs = [0i32, 99, -400, 77];
-        let mut out = [0u32; 4];
+        let mut out = [std::mem::MaybeUninit::<u32>::uninit(); 4];
         let rc = cs_wg_biome_access_batch(
             seed,
             xs.as_ptr(),
             ys.as_ptr(),
             zs.as_ptr(),
-            out.as_mut_ptr(),
+            out.as_mut_ptr().cast::<u32>(),
             4,
         );
         assert_eq!(rc, 0);
+        // SAFETY: the batch wrote all 4 outputs.
+        let out = out.map(|v| unsafe { v.assume_init() });
         for i in 0..4 {
             assert_eq!(out[i], cs_wg_biome_access_sample(seed, xs[i], ys[i], zs[i]));
         }

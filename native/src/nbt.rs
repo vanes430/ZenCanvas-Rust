@@ -275,15 +275,23 @@ fn validate_wire(wire: &[u8]) -> Result<DecodedMeta, i32> {
     Ok(DecodedMeta { need, root, tags })
 }
 
-fn write_slab(wire: &[u8], flags: u32, meta: &DecodedMeta, slab: &mut [u8]) {
-    write_le_u32(slab, 0, CS_NBT_MAGIC);
-    write_le_u32(slab, 4, CS_NBT_ABI_VERSION);
-    write_le_u32(slab, 8, meta.root as u32);
-    write_le_u32(slab, 12, meta.tags);
-    write_le_u32(slab, 16, wire.len() as u32);
-    write_le_u32(slab, 20, flags);
-    write_le_u64(slab, 24, 0u64);
-    slab[SLAB_HEADER_BYTES..SLAB_HEADER_BYTES + wire.len()].copy_from_slice(wire);
+/// # Safety
+/// `slab` must be valid for writing `SLAB_HEADER_BYTES + wire.len()` bytes (it may be
+/// uninitialized) and must not overlap `wire`.
+unsafe fn write_slab(wire: &[u8], flags: u32, meta: &DecodedMeta, slab: *mut u8) {
+    let mut header = [0u8; SLAB_HEADER_BYTES];
+    write_le_u32(&mut header, 0, CS_NBT_MAGIC);
+    write_le_u32(&mut header, 4, CS_NBT_ABI_VERSION);
+    write_le_u32(&mut header, 8, meta.root as u32);
+    write_le_u32(&mut header, 12, meta.tags);
+    write_le_u32(&mut header, 16, wire.len() as u32);
+    write_le_u32(&mut header, 20, flags);
+    write_le_u64(&mut header, 24, 0u64);
+    // SAFETY: Upheld by the caller.
+    unsafe {
+        std::ptr::copy_nonoverlapping(header.as_ptr(), slab, SLAB_HEADER_BYTES);
+        std::ptr::copy_nonoverlapping(wire.as_ptr(), slab.add(SLAB_HEADER_BYTES), wire.len());
+    }
 }
 
 fn validate_slab_header(slab: &[u8]) -> Result<usize, i32> {
@@ -346,9 +354,8 @@ pub extern "C" fn cs_nbt_decode(
         return CS_ERR_TOO_LARGE;
     }
     // SAFETY: Caller guarantees `slab` is valid for writing `slab_cap >= meta.need` bytes
-    // and does not overlap `wire`.
-    let slab_slice = unsafe { std::slice::from_raw_parts_mut(slab, meta.need) };
-    write_slab(wire_slice, flags, &meta, slab_slice);
+    // and does not overlap `wire`; the slab may be uninitialized.
+    unsafe { write_slab(wire_slice, flags, &meta, slab) };
     CS_OK
 }
 
@@ -378,10 +385,10 @@ pub extern "C" fn cs_nbt_encode(
         return CS_ERR_TOO_LARGE;
     }
     if need > 0 {
+        let src = &slab_slice[SLAB_HEADER_BYTES..SLAB_HEADER_BYTES + need];
         // SAFETY: Caller guarantees `wire` is valid for writing `wire_cap >= need` bytes
-        // and does not overlap `slab`.
-        let wire_slice = unsafe { std::slice::from_raw_parts_mut(wire, need) };
-        wire_slice.copy_from_slice(&slab_slice[SLAB_HEADER_BYTES..SLAB_HEADER_BYTES + need]);
+        // (possibly uninitialized) and does not overlap `slab`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), wire, need) };
     }
     CS_OK
 }
@@ -443,18 +450,21 @@ mod tests {
         assert_eq!(root_type, TAG_COMPOUND as u32);
         assert_eq!(tag_count, 6); // root + int + string + list + 2 list elements
 
-        let mut slab = vec![0u8; slab_len as usize];
+        // Deliberately uninitialized output: the C ABI only requires writable memory.
+        let mut slab: Vec<u8> = Vec::with_capacity(slab_len as usize);
         let rc = cs_nbt_decode(
             wire.as_ptr(),
             wire.len(),
             0x55,
             slab.as_mut_ptr(),
-            slab.len(),
+            slab.capacity(),
             &mut slab_len,
             &mut root_type,
             &mut tag_count,
         );
         assert_eq!(rc, CS_OK);
+        // SAFETY: decode wrote `slab_len` bytes.
+        unsafe { slab.set_len(slab_len as usize) };
 
         let mut out_wire_len = 0u64;
         let rc = cs_nbt_encode(
@@ -467,15 +477,17 @@ mod tests {
         assert_eq!(rc, CS_ERR_TOO_LARGE);
         assert_eq!(out_wire_len as usize, wire.len());
 
-        let mut roundtrip = vec![0u8; out_wire_len as usize];
+        let mut roundtrip: Vec<u8> = Vec::with_capacity(out_wire_len as usize);
         let rc = cs_nbt_encode(
             slab.as_ptr(),
             slab.len(),
             roundtrip.as_mut_ptr(),
-            roundtrip.len(),
+            roundtrip.capacity(),
             &mut out_wire_len,
         );
         assert_eq!(rc, CS_OK);
+        // SAFETY: encode wrote `out_wire_len` bytes.
+        unsafe { roundtrip.set_len(out_wire_len as usize) };
         assert_eq!(roundtrip, wire);
     }
 

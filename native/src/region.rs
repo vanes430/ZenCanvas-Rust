@@ -1170,7 +1170,7 @@ fn clear_locked(r: &mut LinearRegion, x: i32, z: i32) -> i32 {
         return CS_OK;
     }
     if sw == 0 {
-        if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 {
+        if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 && r.raw_lens[bi] == 0 {
             return CS_OK;
         }
         let rc = r.ensure_loaded(bucket);
@@ -1209,7 +1209,8 @@ fn read_chunk_locked(
     r: &mut LinearRegion,
     x: i32,
     z: i32,
-    out: Option<&mut [u8]>,
+    out: *mut u8,
+    out_cap: usize,
     meta: &mut Option<ChunkMeta>,
 ) -> i32 {
     let idx32 = region_index(x, z);
@@ -1221,7 +1222,7 @@ fn read_chunk_locked(
         return CS_ERR_NOT_FOUND;
     }
     if sw == 0 {
-        if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 {
+        if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 && r.raw_lens[bi] == 0 {
             return CS_ERR_NOT_FOUND;
         }
         let rc = r.ensure_loaded(bucket);
@@ -1248,31 +1249,34 @@ fn read_chunk_locked(
         len: need_usize,
         version: r.slot_ver[idx],
     });
-    match out {
-        Some(buf) => {
-            if buf.len() < need_usize {
-                return CS_ERR_TOO_LARGE;
-            }
-            if r.in_swap[idx] != 0 {
-                let Some(swap_file) = r.swap_file.as_ref() else {
-                    return CS_ERR_IO;
-                };
-                match pread_slice(swap_file, &mut buf[..need_usize], off) {
-                    Ok(got) if got == need => return CS_OK,
-                    _ => return CS_ERR_IO,
-                }
-            }
-            let start = off as usize;
-            let end = start + need_usize;
-            let data = &r.bucket_data[bi];
-            if end > data.len() {
-                return CS_ERR_CORRUPT;
-            }
-            buf[..need_usize].copy_from_slice(&data[start..end]);
-            CS_OK
-        }
-        None => CS_ERR_TOO_LARGE,
+    if out.is_null() || out_cap < need_usize {
+        return CS_ERR_TOO_LARGE;
     }
+    if r.in_swap[idx] != 0 {
+        let Some(swap_file) = r.swap_file.as_ref() else {
+            return CS_ERR_IO;
+        };
+        // SAFETY: Caller guarantees `out` is valid for `out_cap >= need_usize` writable bytes.
+        // The buffer may be uninitialized, so zero it before forming a byte slice for `read_at`.
+        let buf = unsafe {
+            std::ptr::write_bytes(out, 0, need_usize);
+            std::slice::from_raw_parts_mut(out, need_usize)
+        };
+        return match pread_slice(swap_file, buf, off) {
+            Ok(got) if got == need => CS_OK,
+            _ => CS_ERR_IO,
+        };
+    }
+    let start = off as usize;
+    let end = start + need_usize;
+    let data = &r.bucket_data[bi];
+    if end > data.len() {
+        return CS_ERR_CORRUPT;
+    }
+    // SAFETY: Caller guarantees `out` is valid for `out_cap >= need_usize` writable bytes
+    // (possibly uninitialized) and does not alias the region cache.
+    unsafe { std::ptr::copy_nonoverlapping(data[start..end].as_ptr(), out, need_usize) };
+    CS_OK
 }
 
 fn has_locked(r: &mut LinearRegion, x: i32, z: i32) -> bool {
@@ -1287,7 +1291,7 @@ fn has_locked(r: &mut LinearRegion, x: i32, z: i32) -> bool {
     if sw == 2 {
         return false;
     }
-    if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 {
+    if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 && r.raw_lens[bi] == 0 {
         return false;
     }
     if r.ensure_loaded(bucket) != CS_OK {
@@ -1472,15 +1476,9 @@ pub extern "C" fn cs_region_get(
         if !out.is_null() && out_cap > isize::MAX as usize {
             return CS_ERR_INVALID_ARG;
         }
-        // SAFETY: Caller guarantees `out` (when non-null) is valid for `out_cap` writable bytes.
-        let out_opt = if out.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts_mut(out, out_cap) })
-        };
         let mut meta = None;
         let rc = with_region(handle, CS_ERR_INVALID_ARG, CS_ERR_INVALID_ARG, |r| {
-            read_chunk_locked(r, x, z, out_opt, &mut meta)
+            read_chunk_locked(r, x, z, out, out_cap, &mut meta)
         });
         if let Some(m) = meta {
             // SAFETY: Caller guarantees `out_len` (checked non-null) and optional
@@ -1628,22 +1626,27 @@ mod tests {
         assert_eq!(out_ver, 3);
         assert_eq!(out_ext, 0);
 
-        // Read from swap journal
-        let mut buf = vec![0u8; out_len];
+        // Read from swap journal into an uninitialized buffer
+        let mut uninit: Vec<u8> = Vec::with_capacity(out_len);
         assert_eq!(
-            cs_region_get(h, 2, 3, buf.as_mut_ptr(), buf.len(), &mut out_len, &mut out_ver, &mut out_ext),
+            cs_region_get(h, 2, 3, uninit.as_mut_ptr(), uninit.capacity(), &mut out_len, &mut out_ver, &mut out_ext),
             CS_OK
         );
-        assert_eq!(&buf, payload);
+        // SAFETY: get wrote `out_len` bytes.
+        unsafe { uninit.set_len(out_len) };
+        assert_eq!(&uninit, payload);
 
-        // Flush to Zstd-compressed bucket, then read back from master file
+        // Flush to Zstd-compressed bucket, then read back from master file into an uninitialized buffer
         assert_eq!(cs_region_flush(h), CS_OK);
-        buf.fill(0);
+        let mut uninit: Vec<u8> = Vec::with_capacity(out_len);
         assert_eq!(
-            cs_region_get(h, 2, 3, buf.as_mut_ptr(), buf.len(), &mut out_len, &mut out_ver, &mut out_ext),
+            cs_region_get(h, 2, 3, uninit.as_mut_ptr(), uninit.capacity(), &mut out_len, &mut out_ver, &mut out_ext),
             CS_OK
         );
-        assert_eq!(&buf, payload);
+        // SAFETY: get wrote `out_len` bytes.
+        unsafe { uninit.set_len(out_len) };
+        assert_eq!(&uninit, payload);
+        let mut buf = vec![0u8; out_len];
 
         // Close and verify stale handle fails
         assert_eq!(cs_region_close(h), CS_OK);
@@ -1665,6 +1668,45 @@ mod tests {
         assert_eq!(cs_region_has(h2, 2, 3), 0);
         assert_eq!(cs_region_close(h2), CS_OK);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inconsistent_bucket_lengths_report_corrupt() {
+        let dir = std::env::temp_dir().join(format!("cs_region_corrupt_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("r.0.0.b_linear");
+        let _ = std::fs::remove_file(format!("{}.swp", path.display()));
+
+        // Bucket 0 header: offset=0, comp_len=0, raw_len=4096 (only 0/0 denotes an empty bucket)
+        let mut hdr = [0u8; LINEAR_HEADER_BYTES as usize];
+        put_le32(&mut hdr, 0, LINEAR_MAGIC);
+        put_le32(&mut hdr, 4, LINEAR_VERSION);
+        put_le32(&mut hdr, 16 + 12, 4096);
+        std::fs::write(&path, hdr).unwrap();
+
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let h = cs_region_open_linear(c_path.as_ptr(), c_dir.as_ptr(), 0, 3);
+        assert_ne!(h, 0);
+
+        let mut out_len = 0usize;
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            cs_region_get(h, 0, 0, buf.as_mut_ptr(), buf.len(), &mut out_len, std::ptr::null_mut(), std::ptr::null_mut()),
+            CS_ERR_CORRUPT
+        );
+        assert_eq!(cs_region_clear(h, 0, 0), CS_ERR_CORRUPT);
+        assert_eq!(cs_region_has(h, 0, 0), 0);
+
+        // An untouched, consistently empty bucket is still reported as absent.
+        assert_eq!(
+            cs_region_get(h, 0, 31, buf.as_mut_ptr(), buf.len(), &mut out_len, std::ptr::null_mut(), std::ptr::null_mut()),
+            CS_ERR_NOT_FOUND
+        );
+        assert_eq!(cs_region_clear(h, 0, 31), CS_OK);
+
+        let _ = cs_region_close(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

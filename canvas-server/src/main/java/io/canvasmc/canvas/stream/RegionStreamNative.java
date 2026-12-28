@@ -46,6 +46,7 @@ public final class RegionStreamNative {
     private static final MethodHandle RECOVER;
     private static final MethodHandle TRAP_CODE;
     private static final MethodHandle TRAP_MSG_COPY;
+    private static final MethodHandle TRAP_MSG_LEGACY;
 
     private static final Cleaner CLEANER = Cleaner.create();
     private static final int INITIAL_READ_BUF_BYTES = 65536;
@@ -71,7 +72,7 @@ public final class RegionStreamNative {
         boolean ok = false;
         String status = "not loaded";
         MethodHandle get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null, recover = null;
-        MethodHandle trapCode = null, trapMsgCopy = null;
+        MethodHandle trapCode = null, trapMsgCopy = null, trapMsgLegacy = null;
         try {
             NativeStreamLibrary.Loaded loaded = NativeStreamLibrary.get();
             if (!loaded.isLoaded()) {
@@ -84,13 +85,23 @@ public final class RegionStreamNative {
                     status = "library has no region ABI";
                 } else {
                     trapCode = LINKER.downcallHandle(NativeStreamLibrary.find(lookup, "canvas_last_trap_code"), FunctionDescriptor.of(ValueLayout.JAVA_INT));
-                    trapMsgCopy = LINKER.downcallHandle(
-                        NativeStreamLibrary.find(lookup, "canvas_last_trap_msg_copy"),
-                        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
-                    );
+                    // Prefer the copy export; v2 library overrides built before it existed only export
+                    // the pointer-returning accessor.
+                    var copySymbol = lookup.find("canvas_last_trap_msg_copy");
+                    if (copySymbol.isPresent()) {
+                        trapMsgCopy = LINKER.downcallHandle(
+                            copySymbol.get(),
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+                        );
+                    } else {
+                        trapMsgLegacy = LINKER.downcallHandle(
+                            NativeStreamLibrary.find(lookup, "canvas_last_trap_msg"),
+                            FunctionDescriptor.of(ValueLayout.ADDRESS)
+                        );
+                    }
                     MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
                     int version = (int) abi.invokeExact();
-                    String abiTrap = trapDescription(trapCode, trapMsgCopy, "cs_region_abi_version");
+                    String abiTrap = trapDescription(trapCode, trapMsgCopy, trapMsgLegacy, "cs_region_abi_version");
                     if (abiTrap != null) {
                         status = abiTrap;
                     } else if (version != ABI_VERSION) {
@@ -170,13 +181,15 @@ public final class RegionStreamNative {
         RECOVER = recover;
         TRAP_CODE = trapCode;
         TRAP_MSG_COPY = trapMsgCopy;
+        TRAP_MSG_LEGACY = trapMsgLegacy;
     }
 
     /**
      * Reads the thread-local Rust trap record immediately after a native call into a Java-owned
-     * buffer (avoiding {@code MemorySegment.reinterpret} on raw native pointers).
+     * buffer (avoiding {@code MemorySegment.reinterpret} on raw native pointers). Falls back to the
+     * legacy pointer accessor for older v2 libraries that lack {@code canvas_last_trap_msg_copy}.
      */
-    private static String trapDescription(final MethodHandle trapCode, final MethodHandle trapMsgCopy, final String operation) {
+    private static String trapDescription(final MethodHandle trapCode, final MethodHandle trapMsgCopy, final MethodHandle trapMsgLegacy, final String operation) {
         int code;
         try {
             code = (int) trapCode.invokeExact();
@@ -187,17 +200,25 @@ public final class RegionStreamNative {
             return null;
         }
         String message = "<unavailable>";
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment buf = arena.allocate(1024L);
-            long written = (long) trapMsgCopy.invokeExact(buf, buf.byteSize());
-            if (written > 0L && written <= buf.byteSize()) {
-                byte[] bytes = new byte[(int) written];
-                MemorySegment.copy(buf, ValueLayout.JAVA_BYTE, 0L, bytes, 0, (int) written);
-                message = new String(bytes, StandardCharsets.UTF_8);
-            } else {
-                message = "";
+        if (trapMsgCopy == null) {
+            try {
+                MemorySegment ptr = (MemorySegment) trapMsgLegacy.invokeExact();
+                message = MemorySegment.NULL.equals(ptr) ? "" : ptr.reinterpret(1024L).getString(0L);
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+        } else {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment buf = arena.allocate(1024L);
+                long written = (long) trapMsgCopy.invokeExact(buf, buf.byteSize());
+                if (written > 0L && written <= buf.byteSize()) {
+                    byte[] bytes = new byte[(int) written];
+                    MemorySegment.copy(buf, ValueLayout.JAVA_BYTE, 0L, bytes, 0, (int) written);
+                    message = new String(bytes, StandardCharsets.UTF_8);
+                } else {
+                    message = "";
+                }
+            } catch (Throwable ignored) {
+            }
         }
         if (message.isEmpty()) {
             message = "<no message>";
@@ -206,10 +227,10 @@ public final class RegionStreamNative {
     }
 
     private static String trapDescription(final String operation) {
-        if (TRAP_CODE == null || TRAP_MSG_COPY == null) {
+        if (TRAP_CODE == null || (TRAP_MSG_COPY == null && TRAP_MSG_LEGACY == null)) {
             return null;
         }
-        return trapDescription(TRAP_CODE, TRAP_MSG_COPY, operation);
+        return trapDescription(TRAP_CODE, TRAP_MSG_COPY, TRAP_MSG_LEGACY, operation);
     }
 
     /**

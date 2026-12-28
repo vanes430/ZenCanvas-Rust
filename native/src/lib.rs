@@ -52,9 +52,9 @@ pub extern "C" fn canvas_last_trap_msg_copy(out: *mut u8, cap: usize) -> usize {
         let bytes = msg.as_bytes();
         let n = bytes.len().min(cap);
         if n > 0 {
-            // SAFETY: Caller guarantees `out` is valid for writing `cap >= n` bytes.
-            let dst = unsafe { std::slice::from_raw_parts_mut(out, n) };
-            dst.copy_from_slice(&bytes[..n]);
+            // SAFETY: Caller guarantees `out` is valid for writing `cap >= n` bytes; the
+            // buffer may be uninitialized.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n) };
         }
         n
     })
