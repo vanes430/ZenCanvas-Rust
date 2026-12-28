@@ -24,7 +24,7 @@
 -            );
 -        }
 +        selected = VERSION_NONE;
-+        LOGGER.info("Region storage: B_LINEAR (rust native region: {}, native noise: {})", io.canvasmc.canvas.stream.RegionStreamNative.status(), io.canvasmc.canvas.stream.NoiseNative.statusDescription()); // Canvas Rust - B_LINEAR region + noise
++        io.canvasmc.canvas.stream.NativeStreamLibrary.logStartupDiagnostics(LOGGER, optionName); // Canvas Rust - detailed native startup diagnostics
      }
  
      public static RegionFileVersion getSelected() {

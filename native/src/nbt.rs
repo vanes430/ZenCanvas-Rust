@@ -1,7 +1,8 @@
 //! Zero-allocation, bounds-checked wire-NBT <-> flat CNBT slab codec.
 //!
-//! C ABI exports (`cs_nbt_*`) use only raw pointer operations and caller-owned
-//! buffers; no native allocation occurs on any path.
+//! All internal parsing, validation, and slab encoding/decoding operate on safe
+//! Rust slices (`&[u8]` / `&mut [u8]`). `unsafe` is confined strictly to the C
+//! ABI boundary where caller-owned buffers are converted to slices.
 
 const CS_NBT_ABI_VERSION: u32 = 1;
 const CS_NBT_MAGIC: u32 = 0x5442_4E43; // "CNBT" LE
@@ -40,66 +41,36 @@ const TAG_LONG_ARRAY: u8 = 12;
 const SLAB_HEADER_BYTES: usize = 32;
 
 #[inline]
-unsafe fn read_u8(base: *const u8, off: usize) -> u8 {
-    unsafe { *base.add(off) }
+fn read_be_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([buf[off], buf[off + 1]])
 }
 
 #[inline]
-unsafe fn write_u8(base: *mut u8, off: usize, v: u8) {
-    unsafe { *base.add(off) = v };
+fn read_be_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline]
-unsafe fn read_be_u16(base: *const u8, off: usize) -> u16 {
-    let b0 = unsafe { read_u8(base, off) } as u16;
-    let b1 = unsafe { read_u8(base, off + 1) } as u16;
-    (b0 << 8) | b1
+fn read_le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline]
-unsafe fn read_be_u32(base: *const u8, off: usize) -> u32 {
-    let b0 = unsafe { read_u8(base, off) } as u32;
-    let b1 = unsafe { read_u8(base, off + 1) } as u32;
-    let b2 = unsafe { read_u8(base, off + 2) } as u32;
-    let b3 = unsafe { read_u8(base, off + 3) } as u32;
-    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+fn write_le_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 #[inline]
-unsafe fn read_le_u32(base: *const u8, off: usize) -> u32 {
-    let b0 = unsafe { read_u8(base, off) } as u32;
-    let b1 = unsafe { read_u8(base, off + 1) } as u32;
-    let b2 = unsafe { read_u8(base, off + 2) } as u32;
-    let b3 = unsafe { read_u8(base, off + 3) } as u32;
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-}
-
-#[inline]
-unsafe fn write_le_u32(base: *mut u8, off: usize, v: u32) {
-    unsafe {
-        write_u8(base, off, (v & 0xFF) as u8);
-        write_u8(base, off + 1, ((v >> 8) & 0xFF) as u8);
-        write_u8(base, off + 2, ((v >> 16) & 0xFF) as u8);
-        write_u8(base, off + 3, ((v >> 24) & 0xFF) as u8);
-    }
-}
-
-#[inline]
-unsafe fn write_le_u64(base: *mut u8, off: usize, v: u64) {
-    unsafe {
-        write_le_u32(base, off, (v & 0xFFFF_FFFF) as u32);
-        write_le_u32(base, off + 4, (v >> 32) as u32);
-    }
+fn write_le_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
 /// Validates a Java modified-UTF-8 byte span without allocating.
-unsafe fn validate_mutf8(wire: *const u8, start: usize, byte_len: usize) -> i32 {
-    let mut pos = start;
-    let Some(end) = start.checked_add(byte_len) else {
-        return CS_ERR_CORRUPT;
-    };
+fn validate_mutf8(bytes: &[u8]) -> i32 {
+    let mut pos = 0usize;
+    let end = bytes.len();
     while pos < end {
-        let b0 = unsafe { read_u8(wire, pos) };
+        let b0 = bytes[pos];
         if (b0 & 0x80) == 0 {
             if b0 == 0 {
                 return CS_ERR_CORRUPT;
@@ -109,7 +80,7 @@ unsafe fn validate_mutf8(wire: *const u8, start: usize, byte_len: usize) -> i32 
             if end - pos < 2 {
                 return CS_ERR_CORRUPT;
             }
-            let b1 = unsafe { read_u8(wire, pos + 1) };
+            let b1 = bytes[pos + 1];
             if (b1 & 0xC0) != 0x80 {
                 return CS_ERR_CORRUPT;
             }
@@ -118,8 +89,8 @@ unsafe fn validate_mutf8(wire: *const u8, start: usize, byte_len: usize) -> i32 
             if end - pos < 3 {
                 return CS_ERR_CORRUPT;
             }
-            let b1 = unsafe { read_u8(wire, pos + 1) };
-            let b2 = unsafe { read_u8(wire, pos + 2) };
+            let b1 = bytes[pos + 1];
+            let b2 = bytes[pos + 2];
             if ((b1 & 0xC0) != 0x80) || ((b2 & 0xC0) != 0x80) {
                 return CS_ERR_CORRUPT;
             }
@@ -132,9 +103,8 @@ unsafe fn validate_mutf8(wire: *const u8, start: usize, byte_len: usize) -> i32 
 }
 
 /// Validates wire-NBT payload framing and counts total tags (dry run / fast validator).
-unsafe fn validate_payload(
-    wire: *const u8,
-    wire_len: usize,
+fn validate_payload(
+    wire: &[u8],
     pos: &mut usize,
     tag: u8,
     depth: u32,
@@ -144,101 +114,102 @@ unsafe fn validate_payload(
         return CS_ERR_CORRUPT;
     }
     *tags = tags.wrapping_add(1);
+    let wire_len = wire.len();
     let remaining = wire_len.saturating_sub(*pos);
-    if tag == TAG_BYTE {
-        if remaining < 1 {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += 1;
-    } else if tag == TAG_SHORT {
-        if remaining < 2 {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += 2;
-    } else if tag == TAG_INT || tag == TAG_FLOAT {
-        if remaining < 4 {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += 4;
-    } else if tag == TAG_LONG || tag == TAG_DOUBLE {
-        if remaining < 8 {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += 8;
-    } else if tag == TAG_BYTE_ARRAY {
-        if remaining < 4 {
-            return CS_ERR_CORRUPT;
-        }
-        let n = unsafe { read_be_u32(wire, *pos) } as usize;
-        *pos += 4;
-        if n > wire_len - *pos {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += n;
-    } else if tag == TAG_STRING {
-        if remaining < 2 {
-            return CS_ERR_CORRUPT;
-        }
-        let n = unsafe { read_be_u16(wire, *pos) } as usize;
-        *pos += 2;
-        if n > wire_len - *pos {
-            return CS_ERR_CORRUPT;
-        }
-        let vrc = unsafe { validate_mutf8(wire, *pos, n) };
-        if vrc != CS_OK {
-            return vrc;
-        }
-        *pos += n;
-    } else if tag == TAG_INT_ARRAY {
-        if remaining < 4 {
-            return CS_ERR_CORRUPT;
-        }
-        let n = unsafe { read_be_u32(wire, *pos) } as usize;
-        *pos += 4;
-        if (n as u64) > ((wire_len - *pos) as u64) / 4 {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += n * 4;
-    } else if tag == TAG_LONG_ARRAY {
-        if remaining < 4 {
-            return CS_ERR_CORRUPT;
-        }
-        let n = unsafe { read_be_u32(wire, *pos) } as usize;
-        *pos += 4;
-        if (n as u64) > ((wire_len - *pos) as u64) / 8 {
-            return CS_ERR_CORRUPT;
-        }
-        *pos += n * 8;
-    } else if tag == TAG_LIST {
-        if remaining < 5 {
-            return CS_ERR_CORRUPT;
-        }
-        let elem = unsafe { read_u8(wire, *pos) };
-        let n = unsafe { read_be_u32(wire, *pos + 1) };
-        *pos += 5;
-        let mut i: u32 = 0;
-        while i < n {
-            let rc = unsafe {
-                validate_payload(
-                    wire,
-                    wire_len,
-                    pos,
-                    elem,
-                    depth.saturating_add(1),
-                    tags,
-                )
-            };
-            if rc != CS_OK {
-                return rc;
+    match tag {
+        TAG_BYTE => {
+            if remaining < 1 {
+                return CS_ERR_CORRUPT;
             }
-            i = i.wrapping_add(1);
+            *pos += 1;
         }
-    } else if tag == TAG_COMPOUND {
-        loop {
+        TAG_SHORT => {
+            if remaining < 2 {
+                return CS_ERR_CORRUPT;
+            }
+            *pos += 2;
+        }
+        TAG_INT | TAG_FLOAT => {
+            if remaining < 4 {
+                return CS_ERR_CORRUPT;
+            }
+            *pos += 4;
+        }
+        TAG_LONG | TAG_DOUBLE => {
+            if remaining < 8 {
+                return CS_ERR_CORRUPT;
+            }
+            *pos += 8;
+        }
+        TAG_BYTE_ARRAY => {
+            if remaining < 4 {
+                return CS_ERR_CORRUPT;
+            }
+            let n = read_be_u32(wire, *pos) as usize;
+            *pos += 4;
+            if n > wire_len - *pos {
+                return CS_ERR_CORRUPT;
+            }
+            *pos += n;
+        }
+        TAG_STRING => {
+            if remaining < 2 {
+                return CS_ERR_CORRUPT;
+            }
+            let n = read_be_u16(wire, *pos) as usize;
+            *pos += 2;
+            if n > wire_len - *pos {
+                return CS_ERR_CORRUPT;
+            }
+            let vrc = validate_mutf8(&wire[*pos..*pos + n]);
+            if vrc != CS_OK {
+                return vrc;
+            }
+            *pos += n;
+        }
+        TAG_INT_ARRAY => {
+            if remaining < 4 {
+                return CS_ERR_CORRUPT;
+            }
+            let n = read_be_u32(wire, *pos) as usize;
+            *pos += 4;
+            if (n as u64) > ((wire_len - *pos) as u64) / 4 {
+                return CS_ERR_CORRUPT;
+            }
+            *pos += n * 4;
+        }
+        TAG_LONG_ARRAY => {
+            if remaining < 4 {
+                return CS_ERR_CORRUPT;
+            }
+            let n = read_be_u32(wire, *pos) as usize;
+            *pos += 4;
+            if (n as u64) > ((wire_len - *pos) as u64) / 8 {
+                return CS_ERR_CORRUPT;
+            }
+            *pos += n * 8;
+        }
+        TAG_LIST => {
+            if remaining < 5 {
+                return CS_ERR_CORRUPT;
+            }
+            let elem = wire[*pos];
+            let n = read_be_u32(wire, *pos + 1);
+            *pos += 5;
+            let mut i: u32 = 0;
+            while i < n {
+                let rc = validate_payload(wire, pos, elem, depth.saturating_add(1), tags);
+                if rc != CS_OK {
+                    return rc;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        TAG_COMPOUND => loop {
             if wire_len - *pos < 1 {
                 return CS_ERR_CORRUPT;
             }
-            let child = unsafe { read_u8(wire, *pos) };
+            let child = wire[*pos];
             *pos += 1;
             if child == TAG_END {
                 break;
@@ -246,139 +217,98 @@ unsafe fn validate_payload(
             if wire_len - *pos < 2 {
                 return CS_ERR_CORRUPT;
             }
-            let klen = unsafe { read_be_u16(wire, *pos) } as usize;
+            let klen = read_be_u16(wire, *pos) as usize;
             *pos += 2;
             if klen > wire_len - *pos {
                 return CS_ERR_CORRUPT;
             }
-            let krc = unsafe { validate_mutf8(wire, *pos, klen) };
+            let krc = validate_mutf8(&wire[*pos..*pos + klen]);
             if krc != CS_OK {
                 return krc;
             }
             *pos += klen;
-            let rc = unsafe {
-                validate_payload(
-                    wire,
-                    wire_len,
-                    pos,
-                    child,
-                    depth.saturating_add(1),
-                    tags,
-                )
-            };
+            let rc = validate_payload(wire, pos, child, depth.saturating_add(1), tags);
             if rc != CS_OK {
                 return rc;
             }
-        }
-    } else {
-        return CS_ERR_CORRUPT;
+        },
+        _ => return CS_ERR_CORRUPT,
     }
     CS_OK
 }
 
-fn nbt_decode(
-    wire: *const u8,
-    wire_len: usize,
-    flags: u32,
-    slab: *mut u8,
-    slab_cap: usize,
-    out_slab_len: *mut u64,
-    out_root_type: *mut u32,
-    out_tag_count: *mut u32,
-) -> i32 {
-    if wire.is_null() || wire_len < 3 {
-        return CS_ERR_INVALID_ARG;
+struct DecodedMeta {
+    need: usize,
+    root: u8,
+    tags: u32,
+}
+
+fn validate_wire(wire: &[u8]) -> Result<DecodedMeta, i32> {
+    let wire_len = wire.len();
+    if wire_len < 3 {
+        return Err(CS_ERR_INVALID_ARG);
     }
-    let root = unsafe { read_u8(wire, 0) };
+    let root = wire[0];
     if root != TAG_COMPOUND {
-        return CS_ERR_CORRUPT;
+        return Err(CS_ERR_CORRUPT);
     }
-    let name_len = unsafe { read_be_u16(wire, 1) } as usize;
+    let name_len = read_be_u16(wire, 1) as usize;
     if name_len > wire_len - 3 {
-        return CS_ERR_CORRUPT;
+        return Err(CS_ERR_CORRUPT);
     }
-    let nrc = unsafe { validate_mutf8(wire, 3, name_len) };
+    let nrc = validate_mutf8(&wire[3..3 + name_len]);
     if nrc != CS_OK {
-        return nrc;
+        return Err(nrc);
     }
     let mut pos = 3 + name_len;
     let mut tags: u32 = 0;
-    let rc = unsafe { validate_payload(wire, wire_len, &mut pos, root, 0, &mut tags) };
+    let rc = validate_payload(wire, &mut pos, root, 0, &mut tags);
     if rc != CS_OK {
-        return rc;
+        return Err(rc);
     }
     if pos != wire_len {
-        return CS_ERR_CORRUPT;
+        return Err(CS_ERR_CORRUPT);
     }
-
     let Some(need) = SLAB_HEADER_BYTES.checked_add(wire_len) else {
-        return CS_ERR_TOO_LARGE;
+        return Err(CS_ERR_TOO_LARGE);
     };
-    if !out_slab_len.is_null() {
-        unsafe { out_slab_len.write(need as u64) };
-    }
-    if !out_root_type.is_null() {
-        unsafe { out_root_type.write(root as u32) };
-    }
-    if !out_tag_count.is_null() {
-        unsafe { out_tag_count.write(tags) };
-    }
-    if slab.is_null() || slab_cap < need {
-        return CS_ERR_TOO_LARGE;
-    }
-
-    unsafe {
-        write_le_u32(slab, 0, CS_NBT_MAGIC);
-        write_le_u32(slab, 4, CS_NBT_ABI_VERSION);
-        write_le_u32(slab, 8, root as u32);
-        write_le_u32(slab, 12, tags);
-        write_le_u32(slab, 16, wire_len as u32);
-        write_le_u32(slab, 20, flags);
-        write_le_u64(slab, 24, 0u64);
-
-        let mut i = 0usize;
-        while i < wire_len {
-            write_u8(slab, SLAB_HEADER_BYTES + i, read_u8(wire, i));
-            i += 1;
-        }
-    }
-    CS_OK
+    Ok(DecodedMeta { need, root, tags })
 }
 
-fn nbt_encode(
-    slab: *const u8,
-    slab_len: usize,
-    wire: *mut u8,
-    wire_cap: usize,
-    out_wire_len: *mut u64,
-) -> i32 {
-    if slab.is_null() || slab_len < SLAB_HEADER_BYTES {
-        return CS_ERR_INVALID_ARG;
-    }
-    if unsafe { read_le_u32(slab, 0) } != CS_NBT_MAGIC {
-        return CS_ERR_CORRUPT;
-    }
-    if unsafe { read_le_u32(slab, 4) } != CS_NBT_ABI_VERSION {
-        return CS_ERR_CORRUPT;
-    }
-    let need = unsafe { read_le_u32(slab, 16) } as usize;
-    if need > slab_len - SLAB_HEADER_BYTES {
-        return CS_ERR_CORRUPT;
-    }
-    if !out_wire_len.is_null() {
-        unsafe { out_wire_len.write(need as u64) };
-    }
-    if wire.is_null() || wire_cap < need {
-        return CS_ERR_TOO_LARGE;
-    }
+/// # Safety
+/// `slab` must be valid for writing `SLAB_HEADER_BYTES + wire.len()` bytes (it may be
+/// uninitialized) and must not overlap `wire`.
+unsafe fn write_slab(wire: &[u8], flags: u32, meta: &DecodedMeta, slab: *mut u8) {
+    let mut header = [0u8; SLAB_HEADER_BYTES];
+    write_le_u32(&mut header, 0, CS_NBT_MAGIC);
+    write_le_u32(&mut header, 4, CS_NBT_ABI_VERSION);
+    write_le_u32(&mut header, 8, meta.root as u32);
+    write_le_u32(&mut header, 12, meta.tags);
+    write_le_u32(&mut header, 16, wire.len() as u32);
+    write_le_u32(&mut header, 20, flags);
+    write_le_u64(&mut header, 24, 0u64);
+    // SAFETY: Upheld by the caller.
     unsafe {
-        let mut i = 0usize;
-        while i < need {
-            write_u8(wire, i, read_u8(slab, SLAB_HEADER_BYTES + i));
-            i += 1;
-        }
+        std::ptr::copy_nonoverlapping(header.as_ptr(), slab, SLAB_HEADER_BYTES);
+        std::ptr::copy_nonoverlapping(wire.as_ptr(), slab.add(SLAB_HEADER_BYTES), wire.len());
     }
-    CS_OK
+}
+
+fn validate_slab_header(slab: &[u8]) -> Result<usize, i32> {
+    if slab.len() < SLAB_HEADER_BYTES {
+        return Err(CS_ERR_INVALID_ARG);
+    }
+    if read_le_u32(slab, 0) != CS_NBT_MAGIC {
+        return Err(CS_ERR_CORRUPT);
+    }
+    if read_le_u32(slab, 4) != CS_NBT_ABI_VERSION {
+        return Err(CS_ERR_CORRUPT);
+    }
+    let need = read_le_u32(slab, 16) as usize;
+    if need > slab.len() - SLAB_HEADER_BYTES {
+        return Err(CS_ERR_CORRUPT);
+    }
+    Ok(need)
 }
 
 #[unsafe(no_mangle)]
@@ -397,16 +327,36 @@ pub extern "C" fn cs_nbt_decode(
     out_root_type: *mut u32,
     out_tag_count: *mut u32,
 ) -> i32 {
-    nbt_decode(
-        wire,
-        wire_len,
-        flags,
-        slab,
-        slab_cap,
-        out_slab_len,
-        out_root_type,
-        out_tag_count,
-    )
+    if wire.is_null() || wire_len < 3 || wire_len > isize::MAX as usize {
+        return CS_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees `wire` is valid for reading `wire_len` bytes.
+    let wire_slice = unsafe { std::slice::from_raw_parts(wire, wire_len) };
+    let meta = match validate_wire(wire_slice) {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+
+    // SAFETY: Caller guarantees non-null out pointers are valid and aligned for writes.
+    unsafe {
+        if !out_slab_len.is_null() {
+            out_slab_len.write(meta.need as u64);
+        }
+        if !out_root_type.is_null() {
+            out_root_type.write(meta.root as u32);
+        }
+        if !out_tag_count.is_null() {
+            out_tag_count.write(meta.tags);
+        }
+    }
+
+    if slab.is_null() || slab_cap < meta.need || meta.need > isize::MAX as usize {
+        return CS_ERR_TOO_LARGE;
+    }
+    // SAFETY: Caller guarantees `slab` is valid for writing `slab_cap >= meta.need` bytes
+    // and does not overlap `wire`; the slab may be uninitialized.
+    unsafe { write_slab(wire_slice, flags, &meta, slab) };
+    CS_OK
 }
 
 #[unsafe(no_mangle)]
@@ -417,5 +367,162 @@ pub extern "C" fn cs_nbt_encode(
     wire_cap: usize,
     out_wire_len: *mut u64,
 ) -> i32 {
-    nbt_encode(slab, slab_len, wire, wire_cap, out_wire_len)
+    if slab.is_null() || slab_len < SLAB_HEADER_BYTES || slab_len > isize::MAX as usize {
+        return CS_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees `slab` is valid for reading `slab_len` bytes.
+    let slab_slice = unsafe { std::slice::from_raw_parts(slab, slab_len) };
+    let need = match validate_slab_header(slab_slice) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+
+    if !out_wire_len.is_null() {
+        // SAFETY: Caller guarantees non-null `out_wire_len` is valid for writes.
+        unsafe { out_wire_len.write(need as u64) };
+    }
+    if wire.is_null() || wire_cap < need {
+        return CS_ERR_TOO_LARGE;
+    }
+    if need > 0 {
+        let src = &slab_slice[SLAB_HEADER_BYTES..SLAB_HEADER_BYTES + need];
+        // SAFETY: Caller guarantees `wire` is valid for writing `wire_cap >= need` bytes
+        // (possibly uninitialized) and does not overlap `slab`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), wire, need) };
+    }
+    CS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_wire_nbt() -> Vec<u8> {
+        let mut w = Vec::new();
+        // Root TAG_COMPOUND, name ""
+        w.push(TAG_COMPOUND);
+        w.extend_from_slice(&0u16.to_be_bytes());
+        // TAG_INT "x" = 42
+        w.push(TAG_INT);
+        w.extend_from_slice(&1u16.to_be_bytes());
+        w.push(b'x');
+        w.extend_from_slice(&42i32.to_be_bytes());
+        // TAG_STRING "s" = "hi"
+        w.push(TAG_STRING);
+        w.extend_from_slice(&1u16.to_be_bytes());
+        w.push(b's');
+        w.extend_from_slice(&2u16.to_be_bytes());
+        w.extend_from_slice(b"hi");
+        // TAG_LIST "l" of 2 TAG_BYTEs
+        w.push(TAG_LIST);
+        w.extend_from_slice(&1u16.to_be_bytes());
+        w.push(b'l');
+        w.push(TAG_BYTE);
+        w.extend_from_slice(&2u32.to_be_bytes());
+        w.extend_from_slice(&[7, 8]);
+        // TAG_END
+        w.push(TAG_END);
+        w
+    }
+
+    #[test]
+    fn decode_encode_roundtrip_and_size_query() {
+        assert_eq!(cs_nbt_abi_version(), 1);
+        let wire = sample_wire_nbt();
+
+        let mut slab_len = 0u64;
+        let mut root_type = 0u32;
+        let mut tag_count = 0u32;
+
+        // Size query with null slab
+        let rc = cs_nbt_decode(
+            wire.as_ptr(),
+            wire.len(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut slab_len,
+            &mut root_type,
+            &mut tag_count,
+        );
+        assert_eq!(rc, CS_ERR_TOO_LARGE);
+        assert_eq!(slab_len as usize, SLAB_HEADER_BYTES + wire.len());
+        assert_eq!(root_type, TAG_COMPOUND as u32);
+        assert_eq!(tag_count, 6); // root + int + string + list + 2 list elements
+
+        // Deliberately uninitialized output: the C ABI only requires writable memory.
+        let mut slab: Vec<u8> = Vec::with_capacity(slab_len as usize);
+        let rc = cs_nbt_decode(
+            wire.as_ptr(),
+            wire.len(),
+            0x55,
+            slab.as_mut_ptr(),
+            slab.capacity(),
+            &mut slab_len,
+            &mut root_type,
+            &mut tag_count,
+        );
+        assert_eq!(rc, CS_OK);
+        // SAFETY: decode wrote `slab_len` bytes.
+        unsafe { slab.set_len(slab_len as usize) };
+
+        let mut out_wire_len = 0u64;
+        let rc = cs_nbt_encode(
+            slab.as_ptr(),
+            slab.len(),
+            std::ptr::null_mut(),
+            0,
+            &mut out_wire_len,
+        );
+        assert_eq!(rc, CS_ERR_TOO_LARGE);
+        assert_eq!(out_wire_len as usize, wire.len());
+
+        let mut roundtrip: Vec<u8> = Vec::with_capacity(out_wire_len as usize);
+        let rc = cs_nbt_encode(
+            slab.as_ptr(),
+            slab.len(),
+            roundtrip.as_mut_ptr(),
+            roundtrip.capacity(),
+            &mut out_wire_len,
+        );
+        assert_eq!(rc, CS_OK);
+        // SAFETY: encode wrote `out_wire_len` bytes.
+        unsafe { roundtrip.set_len(out_wire_len as usize) };
+        assert_eq!(roundtrip, wire);
+    }
+
+    #[test]
+    fn rejects_corrupt_wire_and_mutf8() {
+        // Embedded NUL in key is invalid in Java modified-UTF-8
+        let bad_mutf8 = [TAG_COMPOUND, 0, 1, 0, TAG_END];
+        assert_eq!(
+            cs_nbt_decode(
+                bad_mutf8.as_ptr(),
+                bad_mutf8.len(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            CS_ERR_CORRUPT
+        );
+
+        // Trailing garbage after TAG_END
+        let trailing = [TAG_COMPOUND, 0, 0, TAG_END, 0xFF];
+        assert_eq!(
+            cs_nbt_decode(
+                trailing.as_ptr(),
+                trailing.len(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            CS_ERR_CORRUPT
+        );
+    }
 }

@@ -1,7 +1,6 @@
 package io.canvasmc.canvas.stream;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -10,12 +9,10 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.ref.Cleaner;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.util.HexFormat;
-import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -35,7 +32,6 @@ public final class RegionStreamNative {
     public static final int ERR_NOT_FOUND = -9;
 
     private static final Linker LINKER = Linker.nativeLinker();
-    private static final Arena LIBRARY_ARENA = Arena.ofShared();
     private static final boolean AVAILABLE;
     private static final String STATUS;
     private static final MethodHandle GET;
@@ -49,7 +45,8 @@ public final class RegionStreamNative {
     private static final MethodHandle OPEN_LINEAR;
     private static final MethodHandle RECOVER;
     private static final MethodHandle TRAP_CODE;
-    private static final MethodHandle TRAP_MSG;
+    private static final MethodHandle TRAP_MSG_COPY;
+    private static final MethodHandle TRAP_MSG_LEGACY;
 
     private static final Cleaner CLEANER = Cleaner.create();
     private static final int INITIAL_READ_BUF_BYTES = 65536;
@@ -75,22 +72,36 @@ public final class RegionStreamNative {
         boolean ok = false;
         String status = "not loaded";
         MethodHandle get = null, put = null, clear = null, has = null, exists = null, flush = null, close = null, fileExists = null, openLinear = null, recover = null;
-        MethodHandle trapCode = null, trapMsg = null;
+        MethodHandle trapCode = null, trapMsgCopy = null, trapMsgLegacy = null;
         try {
-            Path path = resolveLibrary();
-            if (path == null) {
-                status = "no bundled library for " + platform();
+            NativeStreamLibrary.Loaded loaded = NativeStreamLibrary.get();
+            if (!loaded.isLoaded()) {
+                status = loaded.error();
             } else {
-                SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
+                Path path = loaded.path();
+                SymbolLookup lookup = loaded.lookup();
                 var abiSymbol = lookup.find("cs_region_abi_version");
                 if (abiSymbol.isEmpty()) {
                     status = "library has no region ABI";
                 } else {
-                    trapCode = LINKER.downcallHandle(find(lookup, "canvas_last_trap_code"), FunctionDescriptor.of(ValueLayout.JAVA_INT));
-                    trapMsg = LINKER.downcallHandle(find(lookup, "canvas_last_trap_msg"), FunctionDescriptor.of(ValueLayout.ADDRESS));
+                    trapCode = LINKER.downcallHandle(NativeStreamLibrary.find(lookup, "canvas_last_trap_code"), FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                    // Prefer the copy export; v2 library overrides built before it existed only export
+                    // the pointer-returning accessor.
+                    var copySymbol = lookup.find("canvas_last_trap_msg_copy");
+                    if (copySymbol.isPresent()) {
+                        trapMsgCopy = LINKER.downcallHandle(
+                            copySymbol.get(),
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
+                        );
+                    } else {
+                        trapMsgLegacy = LINKER.downcallHandle(
+                            NativeStreamLibrary.find(lookup, "canvas_last_trap_msg"),
+                            FunctionDescriptor.of(ValueLayout.ADDRESS)
+                        );
+                    }
                     MethodHandle abi = LINKER.downcallHandle(abiSymbol.get(), FunctionDescriptor.of(ValueLayout.JAVA_INT));
                     int version = (int) abi.invokeExact();
-                    String abiTrap = trapDescription(trapCode, trapMsg, "cs_region_abi_version");
+                    String abiTrap = trapDescription(trapCode, trapMsgCopy, trapMsgLegacy, "cs_region_abi_version");
                     if (abiTrap != null) {
                         status = abiTrap;
                     } else if (version != ABI_VERSION) {
@@ -99,7 +110,7 @@ public final class RegionStreamNative {
                         // Non-critical: cs_region_get/put perform disk I/O, Zstd decompression, and busy-sleeps;
                         // critical(true) would block JVM GC safepoints for the entire duration.
                         get = LINKER.downcallHandle(
-                            find(lookup, "cs_region_get"),
+                            NativeStreamLibrary.find(lookup, "cs_region_get"),
                             FunctionDescriptor.of(
                                 ValueLayout.JAVA_INT,
                                 ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
@@ -108,7 +119,7 @@ public final class RegionStreamNative {
                             )
                         );
                         put = LINKER.downcallHandle(
-                            find(lookup, "cs_region_put"),
+                            NativeStreamLibrary.find(lookup, "cs_region_put"),
                             FunctionDescriptor.of(
                                 ValueLayout.JAVA_INT,
                                 ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
@@ -116,35 +127,35 @@ public final class RegionStreamNative {
                             )
                         );
                         clear = LINKER.downcallHandle(
-                            find(lookup, "cs_region_clear"),
+                            NativeStreamLibrary.find(lookup, "cs_region_clear"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
                         );
                         has = LINKER.downcallHandle(
-                            find(lookup, "cs_region_has"),
+                            NativeStreamLibrary.find(lookup, "cs_region_has"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
                         );
                         exists = LINKER.downcallHandle(
-                            find(lookup, "cs_region_exists"),
+                            NativeStreamLibrary.find(lookup, "cs_region_exists"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
                         );
                         flush = LINKER.downcallHandle(
-                            find(lookup, "cs_region_flush"),
+                            NativeStreamLibrary.find(lookup, "cs_region_flush"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
                         );
                         close = LINKER.downcallHandle(
-                            find(lookup, "cs_region_close"),
+                            NativeStreamLibrary.find(lookup, "cs_region_close"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
                         );
                         fileExists = LINKER.downcallHandle(
-                            find(lookup, "cs_region_file_exists"),
+                            NativeStreamLibrary.find(lookup, "cs_region_file_exists"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
                         );
                         openLinear = LINKER.downcallHandle(
-                            find(lookup, "cs_region_open_linear"),
+                            NativeStreamLibrary.find(lookup, "cs_region_open_linear"),
                             FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
                         );
                         recover = LINKER.downcallHandle(
-                            find(lookup, "cs_region_recover"),
+                            NativeStreamLibrary.find(lookup, "cs_region_recover"),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT)
                         );
                         ok = true;
@@ -169,15 +180,16 @@ public final class RegionStreamNative {
         OPEN_LINEAR = openLinear;
         RECOVER = recover;
         TRAP_CODE = trapCode;
-        TRAP_MSG = trapMsg;
+        TRAP_MSG_COPY = trapMsgCopy;
+        TRAP_MSG_LEGACY = trapMsgLegacy;
     }
 
     /**
-     * Reads (and thereby clears semantics of) the thread-local Rust trap record immediately after
-     * a native call. Native cdylib exports return their zero sentinel on a trap, so a zero status
-     * or handle is only trustworthy once this record is zero too.
+     * Reads the thread-local Rust trap record immediately after a native call into a Java-owned
+     * buffer (avoiding {@code MemorySegment.reinterpret} on raw native pointers). Falls back to the
+     * legacy pointer accessor for older v2 libraries that lack {@code canvas_last_trap_msg_copy}.
      */
-    private static String trapDescription(final MethodHandle trapCode, final MethodHandle trapMsg, final String operation) {
+    private static String trapDescription(final MethodHandle trapCode, final MethodHandle trapMsgCopy, final MethodHandle trapMsgLegacy, final String operation) {
         int code;
         try {
             code = (int) trapCode.invokeExact();
@@ -188,12 +200,25 @@ public final class RegionStreamNative {
             return null;
         }
         String message = "<unavailable>";
-        try {
-            MemorySegment ptr = (MemorySegment) trapMsg.invokeExact();
-            if (ptr != null && ptr.address() != 0L) {
-                message = ptr.reinterpret(1024L).getString(0L);
+        if (trapMsgCopy == null) {
+            try {
+                MemorySegment ptr = (MemorySegment) trapMsgLegacy.invokeExact();
+                message = MemorySegment.NULL.equals(ptr) ? "" : ptr.reinterpret(1024L).getString(0L);
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+        } else {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment buf = arena.allocate(1024L);
+                long written = (long) trapMsgCopy.invokeExact(buf, buf.byteSize());
+                if (written > 0L && written <= buf.byteSize()) {
+                    byte[] bytes = new byte[(int) written];
+                    MemorySegment.copy(buf, ValueLayout.JAVA_BYTE, 0L, bytes, 0, (int) written);
+                    message = new String(bytes, StandardCharsets.UTF_8);
+                } else {
+                    message = "";
+                }
+            } catch (Throwable ignored) {
+            }
         }
         if (message.isEmpty()) {
             message = "<no message>";
@@ -202,10 +227,10 @@ public final class RegionStreamNative {
     }
 
     private static String trapDescription(final String operation) {
-        if (TRAP_CODE == null || TRAP_MSG == null) {
+        if (TRAP_CODE == null || (TRAP_MSG_COPY == null && TRAP_MSG_LEGACY == null)) {
             return null;
         }
-        return trapDescription(TRAP_CODE, TRAP_MSG, operation);
+        return trapDescription(TRAP_CODE, TRAP_MSG_COPY, TRAP_MSG_LEGACY, operation);
     }
 
     /**
@@ -281,7 +306,9 @@ public final class RegionStreamNative {
         if (!AVAILABLE) {
             throw new IOException("Rust B_LINEAR native region backend is unavailable: " + STATUS);
         }
-        requireLinearHeader(path);
+        Objects.requireNonNull(path, "path");
+        Objects.requireNonNull(folder, "folder");
+        // Rust owns all on-disk format validation (BLIN header, version, journal replay).
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = arena.allocateFrom(path.toAbsolutePath().toString());
             MemorySegment f = arena.allocateFrom(folder.toAbsolutePath().toString());
@@ -299,38 +326,6 @@ public final class RegionStreamNative {
         }
     }
 
-    /**
-     * Reject non-empty region files that are not B_LINEAR before handing them to the native
-     * engine. Older debug runs with the Java fallback could leave Anvil data under a
-     * .b_linear name; fail with a clear upgrade error instead of a generic open failure.
-     */
-    private static void requireLinearHeader(final Path path) throws IOException {
-        if (!Files.isRegularFile(path)) {
-            return;
-        }
-        final long size = Files.size(path);
-        if (size == 0L) {
-            return;
-        }
-        if (size < 4L) {
-            throw legacyRegionError(path);
-        }
-        final byte[] magic = new byte[4];
-        try (InputStream in = Files.newInputStream(path)) {
-            int read = in.readNBytes(magic, 0, 4);
-            if (read == 4 && magic[0] == 'B' && magic[1] == 'L' && magic[2] == 'I' && magic[3] == 'N') {
-                return;
-            }
-        }
-        throw legacyRegionError(path);
-    }
-
-    private static IOException legacyRegionError(final Path path) {
-        return new IOException("Region file " + path + " is not a Rust B_LINEAR file (missing BLIN header). "
-            + "It may contain legacy Anvil data from an older Java-fallback run; this build does not convert region files. "
-            + "Restore a B_LINEAR backup or regenerate the world/region before starting.");
-    }
-
     public static Cleaner.Cleanable registerCleaner(final Object owner, final AtomicLong handleRef) {
         return CLEANER.register(owner, () -> {
             final long h = handleRef.getAndSet(0L);
@@ -344,6 +339,9 @@ public final class RegionStreamNative {
     }
 
     public static ChunkData read(final long handle, final int chunkX, final int chunkZ) throws IOException {
+        if (!AVAILABLE || handle == 0L) {
+            throw new IOException("invalid native region handle");
+        }
         Scratch s = SCRATCH.get();
         // Single-call fast path into a reusable 64 KiB off-heap buffer (avoids a second FFI downcall
         // and hot-box lease claim/restore for typical chunks). Falls back to a confined exact-size
@@ -428,6 +426,11 @@ public final class RegionStreamNative {
 
     public static void write(final long handle, final int chunkX, final int chunkZ,
                              final byte[] data, final int offset, final int length) throws IOException {
+        if (!AVAILABLE || handle == 0L) {
+            throw new IOException("invalid native region handle");
+        }
+        Objects.requireNonNull(data, "data");
+        Objects.checkFromIndexSize(offset, length, data.length);
         int status;
         if (length <= MAX_POOLED_WRITE_BYTES) {
             Scratch s = SCRATCH.get();
@@ -462,6 +465,9 @@ public final class RegionStreamNative {
     }
 
     public static void clear(final long handle, final int chunkX, final int chunkZ) throws IOException {
+        if (!AVAILABLE || handle == 0L) {
+            throw new IOException("invalid native region handle");
+        }
         int status;
         try {
             status = (int) CLEAR.invokeExact(handle, chunkX, chunkZ);
@@ -475,6 +481,9 @@ public final class RegionStreamNative {
     }
 
     public static boolean hasChunk(final long handle, final int chunkX, final int chunkZ) {
+        if (!AVAILABLE || handle == 0L) {
+            return false;
+        }
         int result;
         try {
             result = (int) HAS.invokeExact(handle, chunkX, chunkZ);
@@ -486,6 +495,9 @@ public final class RegionStreamNative {
     }
 
     public static boolean chunkExists(final long handle, final int chunkX, final int chunkZ) {
+        if (!AVAILABLE || handle == 0L) {
+            return false;
+        }
         int result;
         try {
             result = (int) EXISTS.invokeExact(handle, chunkX, chunkZ);
@@ -497,6 +509,9 @@ public final class RegionStreamNative {
     }
 
     public static void flush(final long handle) throws IOException {
+        if (!AVAILABLE || handle == 0L) {
+            throw new IOException("invalid native region handle");
+        }
         int status;
         try {
             status = (int) FLUSH.invokeExact(handle);
@@ -510,7 +525,7 @@ public final class RegionStreamNative {
     }
 
     public static void close(final long handle) throws IOException {
-        if (handle == 0L) {
+        if (!AVAILABLE || handle == 0L) {
             return;
         }
         int status;
@@ -523,84 +538,5 @@ public final class RegionStreamNative {
         if (status != OK) {
             throw new IOException("native region close failed (" + status + ")");
         }
-    }
-
-    private static MemorySegment find(SymbolLookup lookup, String name) {
-        Optional<MemorySegment> symbol = lookup.find(name);
-        if (symbol.isEmpty()) {
-            throw new LinkageError("missing native symbol " + name);
-        }
-        return symbol.get();
-    }
-
-    private static Path resolveLibrary() throws Exception {
-        String override = System.getProperty(LIBRARY_PROPERTY, "").trim();
-        if (!override.isEmpty()) {
-            Path path = Path.of(override);
-            if (!Files.isRegularFile(path)) {
-                throw new IllegalArgumentException("library not found: " + path);
-            }
-            return path;
-        }
-        String platform = platform();
-        String resource = "/native/" + platform + "/" + libraryName(platform);
-        try (InputStream in = RegionStreamNative.class.getResourceAsStream(resource)) {
-            if (in == null) {
-                return null;
-            }
-            byte[] bytes = in.readAllBytes();
-            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).substring(0, 16);
-            Path dir = Path.of(System.getProperty("java.io.tmpdir"), "canvas-stream-native");
-            Files.createDirectories(dir);
-            Path target = dir.resolve(digest + "-" + libraryName(platform));
-            if (!Files.isRegularFile(target) || Files.size(target) != bytes.length) {
-                Path temp = Files.createTempFile(dir, "libcanvas_stream-", ".tmp");
-                try {
-                    Files.write(temp, bytes);
-                    try {
-                        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-                    }
-                } finally {
-                    Files.deleteIfExists(temp);
-                }
-            }
-            return target;
-        }
-    }
-
-    private static String platform() {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-        String osPart;
-        if (os.contains("win")) {
-            osPart = "windows";
-        } else if (os.contains("mac") || os.contains("darwin")) {
-            osPart = "macos";
-        } else if (os.contains("linux")) {
-            osPart = "linux";
-        } else {
-            osPart = os.replaceAll("[^a-z0-9]+", "");
-        }
-        String archPart;
-        if (arch.contains("aarch64") || arch.contains("arm64")) {
-            archPart = "arm64";
-        } else if (arch.contains("amd64") || arch.contains("x86_64") || arch.contains("x64")) {
-            archPart = "x64";
-        } else {
-            archPart = arch.replaceAll("[^a-z0-9]+", "");
-        }
-        return osPart + "-" + archPart;
-    }
-
-    private static String libraryName(String platform) {
-        if (platform.startsWith("windows")) {
-            return "canvas_stream.dll";
-        }
-        if (platform.startsWith("macos")) {
-            return "libcanvas_stream.dylib";
-        }
-        return "libcanvas_stream.so";
     }
 }

@@ -1,6 +1,5 @@
 package io.canvasmc.canvas.stream;
 
-import java.io.InputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -10,13 +9,7 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.HexFormat;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -45,7 +38,6 @@ public final class NoiseNative {
     public static final int ERR_INTERNAL = -8;
 
     private static final Linker LINKER = Linker.nativeLinker();
-    private static final Arena LIBRARY_ARENA = Arena.ofShared();
     private static final boolean AVAILABLE;
     private static final String STATUS;
     private static final MethodHandle BANK_CREATE;
@@ -67,11 +59,11 @@ public final class NoiseNative {
         MethodHandle scratchBytes = null;
         MethodHandle sliceEval = null;
         try {
-            Path path = resolveLibrary();
-            if (path == null) {
-                status = "no bundled library for " + platform();
+            NativeStreamLibrary.Loaded loaded = NativeStreamLibrary.get();
+            if (!loaded.isLoaded()) {
+                status = loaded.error();
             } else {
-                SymbolLookup lookup = SymbolLookup.libraryLookup(path, LIBRARY_ARENA);
+                SymbolLookup lookup = loaded.lookup();
                 Optional<MemorySegment> abiSymbol = lookup.find("cs_noise_abi_version");
                 if (abiSymbol.isEmpty()) {
                     status = "library has no noise ABI";
@@ -82,28 +74,28 @@ public final class NoiseNative {
                         status = "ABI mismatch: library=" + version + ", expected=" + ABI_VERSION;
                     } else {
                         bankCreate = LINKER.downcallHandle(
-                            find(lookup, "cs_noise_bank_create"),
+                            NativeStreamLibrary.find(lookup, "cs_noise_bank_create"),
                             FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
                         );
                         bankDestroy = LINKER.downcallHandle(
-                            find(lookup, "cs_noise_bank_destroy"),
+                            NativeStreamLibrary.find(lookup, "cs_noise_bank_destroy"),
                             FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
                         );
                         programCreate = LINKER.downcallHandle(
-                            find(lookup, "cs_wg_program_create"),
+                            NativeStreamLibrary.find(lookup, "cs_wg_program_create"),
                             FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
                         );
                         programDestroy = LINKER.downcallHandle(
-                            find(lookup, "cs_wg_program_destroy"),
+                            NativeStreamLibrary.find(lookup, "cs_wg_program_destroy"),
                             FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG)
                         );
                         scratchBytes = LINKER.downcallHandle(
-                            find(lookup, "cs_wg_program_scratch_bytes"),
+                            NativeStreamLibrary.find(lookup, "cs_wg_program_scratch_bytes"),
                             FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
                         );
                         // Non-critical: blended slices take ~94 us, so critical(true) is not appropriate here.
                         sliceEval = LINKER.downcallHandle(
-                            find(lookup, "cs_wg_slice_eval"),
+                            NativeStreamLibrary.find(lookup, "cs_wg_slice_eval"),
                             FunctionDescriptor.of(
                                 ValueLayout.JAVA_INT,
                                 ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
@@ -116,7 +108,7 @@ public final class NoiseNative {
                             )
                         );
                         ok = true;
-                        status = "enabled (" + path.getFileName() + ", abi=" + version + ")";
+                        status = "enabled (" + loaded.path().getFileName() + ", abi=" + version + ")";
                     }
                 }
             }
@@ -262,8 +254,8 @@ public final class NoiseNative {
                     if (newCapacity > (Integer.MAX_VALUE / 8L)) {
                         return ERR_TOO_LARGE;
                     }
-                    // Each buffer uses its own auto arena so replaced segments and exited threads free native memory.
-                    s.flatCaches = Arena.ofAuto().allocate(newCapacity * 8L);
+                    // Each buffer uses its own auto arena with JAVA_DOUBLE layout for guaranteed 8-byte alignment.
+                    s.flatCaches = Arena.ofAuto().allocate(ValueLayout.JAVA_DOUBLE, newCapacity);
                     s.flatCapacity = newCapacity;
                 }
                 int planeInt = (int) plane;
@@ -285,7 +277,7 @@ public final class NoiseNative {
             if (newCapacity > (Integer.MAX_VALUE / 8L)) {
                 return ERR_TOO_LARGE;
             }
-            s.out = Arena.ofAuto().allocate(newCapacity * 8L);
+            s.out = Arena.ofAuto().allocate(ValueLayout.JAVA_DOUBLE, newCapacity);
             s.outCapacity = newCapacity;
         }
 
@@ -321,86 +313,6 @@ public final class NoiseNative {
             MemorySegment.copy(s.out, ValueLayout.JAVA_DOUBLE, 0L, out, 0, n);
         }
         return status;
-    }
-
-    private static MemorySegment find(final SymbolLookup lookup, final String name) {
-        Optional<MemorySegment> symbol = lookup.find(name);
-        if (symbol.isEmpty()) {
-            throw new LinkageError("missing native symbol " + name);
-        }
-        return symbol.get();
-    }
-
-    private static Path resolveLibrary() throws Exception {
-        String override = System.getProperty(LIBRARY_PROPERTY, "").trim();
-        if (!override.isEmpty()) {
-            Path path = Path.of(override);
-            if (!Files.isRegularFile(path)) {
-                throw new IllegalArgumentException("library not found: " + path);
-            }
-            return path;
-        }
-
-        String platform = platform();
-        String resource = "/native/" + platform + "/" + libraryName(platform);
-        try (InputStream in = NoiseNative.class.getResourceAsStream(resource)) {
-            if (in == null) {
-                return null;
-            }
-            byte[] bytes = in.readAllBytes();
-            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).substring(0, 16);
-            Path dir = Path.of(System.getProperty("java.io.tmpdir"), "canvas-stream-native");
-            Files.createDirectories(dir);
-            Path target = dir.resolve(digest + "-" + libraryName(platform));
-            if (!Files.isRegularFile(target) || Files.size(target) != bytes.length) {
-                Path temp = Files.createTempFile(dir, "libcanvas_stream-", ".tmp");
-                try {
-                    Files.write(temp, bytes);
-                    try {
-                        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-                    }
-                } finally {
-                    Files.deleteIfExists(temp);
-                }
-            }
-            return target;
-        }
-    }
-
-    private static String platform() {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-        String osPart;
-        if (os.contains("win")) {
-            osPart = "windows";
-        } else if (os.contains("mac") || os.contains("darwin")) {
-            osPart = "macos";
-        } else if (os.contains("linux")) {
-            osPart = "linux";
-        } else {
-            osPart = os.replaceAll("[^a-z0-9]+", "");
-        }
-        String archPart;
-        if (arch.contains("aarch64") || arch.contains("arm64")) {
-            archPart = "arm64";
-        } else if (arch.contains("amd64") || arch.contains("x86_64") || arch.contains("x64")) {
-            archPart = "x64";
-        } else {
-            archPart = arch.replaceAll("[^a-z0-9]+", "");
-        }
-        return osPart + "-" + archPart;
-    }
-
-    private static String libraryName(final String platform) {
-        if (platform.startsWith("windows")) {
-            return "canvas_stream.dll";
-        }
-        if (platform.startsWith("macos")) {
-            return "libcanvas_stream.dylib";
-        }
-        return "libcanvas_stream.so";
     }
 
     private static final class Scratch {

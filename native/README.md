@@ -43,7 +43,6 @@ allocation, caller-owned flat slab, modified UTF-8 validation, max depth 512).
 
 - `Cargo.toml` — Rust crate `canvas_stream` (`cdylib`)
 - `src/region.rs`, `src/noise.rs`, `src/nbt.rs` — native implementations
-- `include/canvas_stream_abi.h` — versioned C ABI
 - `smoke/RegionStreamSmoke.java`, `smoke/NoiseParitySmoke.java`, `smoke/NbtStreamSmoke.java`,
   `smoke/DivineWorldgenSmoke.java` — CI smoke/parity tests
 - `build.sh` — `forge build --release`

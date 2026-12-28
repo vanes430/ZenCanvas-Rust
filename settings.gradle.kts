@@ -57,7 +57,7 @@ gradle.lifecycle.beforeProject {
     val canvasChannel = providers.gradleProperty("channel").get().trim()
     val canvasBuildNumber = providers.environmentVariable("BUILD_NUMBER").orNull?.trim()?.toInt()
     val versionString = if (canvasBuildNumber == null) {
-        "$mcVersion.local-SNAPSHOT"
+        "$mcVersion-local-SNAPSHOT"
     } else {
         "$mcVersion.build.$canvasBuildNumber-${canvasChannel.lowercase()}"
     }

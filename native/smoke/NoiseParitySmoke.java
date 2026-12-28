@@ -21,7 +21,7 @@ import java.util.Random;
  * PerlinNoise, NormalNoise, BlendedNoise, Mth and DensityFunctions ops.
  */
 public final class NoiseParitySmoke {
-    // Mirrors canvas_stream_abi.h.
+    // Mirrors the native ABI exports in libcanvas_stream.
     static final int MAGIC_BANK = 0x424E5343;    // "CSNB" little-endian
     static final int MAGIC_PROGRAM = 0x47575343; // "CSWG" little-endian
 

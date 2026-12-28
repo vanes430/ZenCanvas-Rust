@@ -7,7 +7,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
-import java.nio.file.Path;
+import java.util.Objects;
 
 /**
  * Panama FFM bridge for DivineMC-inspired Rust-native worldgen math exports
@@ -29,68 +29,65 @@ public final class DivineWorldgenNative {
         MethodHandle rtree = null;
         boolean ok = false;
         try {
-            String libPath = System.getProperty("canvas.stream.library");
-            SymbolLookup lookup;
-            if (libPath != null && !libPath.isBlank() && java.nio.file.Files.isRegularFile(Path.of(libPath.trim()))) {
-                lookup = SymbolLookup.libraryLookup(Path.of(libPath.trim()).toAbsolutePath(), Arena.ofShared());
-            } else {
-                lookup = SymbolLookup.loaderLookup();
+            NativeStreamLibrary.Loaded loaded = NativeStreamLibrary.get();
+            if (loaded.isLoaded()) {
+                SymbolLookup lookup = loaded.lookup();
+                sample = LINKER.downcallHandle(
+                    NativeStreamLibrary.find(lookup, "cs_wg_biome_access_sample"),
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT
+                    )
+                );
+                batch = LINKER.downcallHandle(
+                    NativeStreamLibrary.find(lookup, "cs_wg_biome_access_batch"),
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG
+                    )
+                );
+                aquifer = LINKER.downcallHandle(
+                    NativeStreamLibrary.find(lookup, "cs_wg_aquifer_refresh_dist"),
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT
+                    )
+                );
+                rtree = LINKER.downcallHandle(
+                    NativeStreamLibrary.find(lookup, "cs_wg_biome_search_tree_calc_args"),
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.JAVA_SHORT
+                    )
+                );
+                ok = true;
             }
-            sample = LINKER.downcallHandle(
-                lookup.find("cs_wg_biome_access_sample").orElseThrow(),
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT
-                )
-            );
-            batch = LINKER.downcallHandle(
-                lookup.find("cs_wg_biome_access_batch").orElseThrow(),
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_LONG
-                )
-            );
-            aquifer = LINKER.downcallHandle(
-                lookup.find("cs_wg_aquifer_refresh_dist").orElseThrow(),
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT
-                )
-            );
-            rtree = LINKER.downcallHandle(
-                lookup.find("cs_wg_biome_search_tree_calc_args").orElseThrow(),
-                FunctionDescriptor.of(
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT
-                )
-            );
-            ok = true;
         } catch (Throwable ignored) {
             ok = false;
         }
@@ -107,7 +104,14 @@ public final class DivineWorldgenNative {
         return AVAILABLE;
     }
 
+    private static void requireAvailable() {
+        if (!AVAILABLE) {
+            throw new IllegalStateException("DivineWorldgenNative is unavailable");
+        }
+    }
+
     public static int biomeAccessSample(long seed, int x, int y, int z) {
+        requireAvailable();
         try {
             return (int) BIOME_ACCESS_SAMPLE.invokeExact(seed, x, y, z);
         } catch (Throwable t) {
@@ -116,11 +120,25 @@ public final class DivineWorldgenNative {
     }
 
     public static int biomeAccessBatch(long seed, int[] xs, int[] ys, int[] zs, int[] out) {
+        requireAvailable();
+        Objects.requireNonNull(xs, "xs");
+        Objects.requireNonNull(ys, "ys");
+        Objects.requireNonNull(zs, "zs");
+        Objects.requireNonNull(out, "out");
         int n = out.length;
+        if (xs.length < n || ys.length < n || zs.length < n) {
+            throw new IllegalArgumentException("input coordinate arrays must have length >= out.length (" + n + ")");
+        }
+        if (n == 0) {
+            return 0;
+        }
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment xSeg = arena.allocateFrom(ValueLayout.JAVA_INT, xs);
-            MemorySegment ySeg = arena.allocateFrom(ValueLayout.JAVA_INT, ys);
-            MemorySegment zSeg = arena.allocateFrom(ValueLayout.JAVA_INT, zs);
+            MemorySegment xSeg = arena.allocate(ValueLayout.JAVA_INT, n);
+            MemorySegment ySeg = arena.allocate(ValueLayout.JAVA_INT, n);
+            MemorySegment zSeg = arena.allocate(ValueLayout.JAVA_INT, n);
+            MemorySegment.copy(xs, 0, xSeg, ValueLayout.JAVA_INT, 0L, n);
+            MemorySegment.copy(ys, 0, ySeg, ValueLayout.JAVA_INT, 0L, n);
+            MemorySegment.copy(zs, 0, zSeg, ValueLayout.JAVA_INT, 0L, n);
             MemorySegment oSeg = arena.allocate(ValueLayout.JAVA_INT, n);
             int rc = (int) BIOME_ACCESS_BATCH.invokeExact(seed, xSeg, ySeg, zSeg, oSeg, (long) n);
             if (rc == 0) {
@@ -144,6 +162,12 @@ public final class DivineWorldgenNative {
         int y,
         int z
     ) {
+        requireAvailable();
+        Objects.requireNonNull(packedPos, "packedPos");
+        Objects.requireNonNull(res, "res");
+        if (res.length < 4 || sizeX <= 0 || sizeZ <= 0 || packedPos.length == 0) {
+            throw new IllegalArgumentException("invalid aquiferRefreshDist arguments");
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment pSeg = arena.allocateFrom(ValueLayout.JAVA_SHORT, packedPos);
             MemorySegment rSeg = arena.allocate(ValueLayout.JAVA_INT, 4);
@@ -165,6 +189,13 @@ public final class DivineWorldgenNative {
         int treeDepth,
         short p0, short p1, short p2, short p3, short p4, short p5, short p6
     ) {
+        requireAvailable();
+        Objects.requireNonNull(nodes, "nodes");
+        if (nodesCount < 0 || (long) nodesCount * 32L > nodes.length) {
+            throw new IllegalArgumentException(
+                "nodes buffer too small: need " + ((long) nodesCount * 32L) + " bytes, got " + nodes.length
+            );
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment nSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, nodes);
             return (int) BIOME_SEARCH_TREE.invokeExact(
