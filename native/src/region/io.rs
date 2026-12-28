@@ -158,3 +158,56 @@ pub(crate) fn pwrite_slice(file: &File, buf: &[u8], off: u64) -> Result<(), ()> 
     Ok(())
 }
 
+
+/// Vectored `pwritev` over contiguous parts (skips short writes / EINTR retries).
+/// Used by the journal append so header+payload cost a single syscall.
+pub(crate) fn pwritev_parts(file: &File, parts: &[&[u8]], off: u64) -> Result<(), ()> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut done: usize = 0;
+    while done < total {
+        // Build iovecs for the not-yet-written suffix.
+        let mut iovs: Vec<libc::iovec> = Vec::with_capacity(parts.len());
+        let mut skip = done;
+        for part in parts {
+            if skip >= part.len() {
+                skip -= part.len();
+                continue;
+            }
+            let slice = &part[skip..];
+            if !slice.is_empty() {
+                iovs.push(libc::iovec {
+                    iov_base: slice.as_ptr() as *mut c_void,
+                    iov_len: slice.len(),
+                });
+            }
+            skip = 0;
+        }
+        if iovs.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `parts` are valid for reading and non-overlapping
+        // with the destination file region.
+        let rc = unsafe {
+            libc::pwritev(
+                file.as_raw_fd(),
+                iovs.as_ptr(),
+                iovs.len() as c_int,
+                (off + done as u64) as libc::off_t,
+            )
+        };
+        if rc > 0 {
+            done += rc as usize;
+        } else if rc == 0 {
+            return Err(());
+        } else {
+            match std::io::Error::last_os_error().kind() {
+                ErrorKind::Interrupted => continue,
+                _ => return Err(()),
+            }
+        }
+    }
+    Ok(())
+}

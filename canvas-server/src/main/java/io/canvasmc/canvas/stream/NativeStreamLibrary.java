@@ -33,6 +33,7 @@ public final class NativeStreamLibrary {
 
     public static void logStartupDiagnostics(final org.slf4j.Logger logger, final String requestedCompression) {
         Loaded loaded = get();
+        applyRegionTuningFromConfig();
         logger.info("================ [ZenCanvas-Rust Native Layer] ================");
         logger.info("  Platform       : {} (Java {}, Panama FFM Arena.global)", platform(), Runtime.version());
         if (loaded.isLoaded()) {
@@ -54,11 +55,75 @@ public final class NativeStreamLibrary {
      * Active region tuning as seen by this process (same env vars/defaults/clamps the native
      * library applies for Zstd level/window, bucket cache cap, and journal auto-flush).
      */
+    // Effective tuning after config apply (env snapshot cannot observe libc setenv calls).
+    private static volatile String appliedTuningSummary;
+
     static String regionTuningSummary() {
+        String applied = appliedTuningSummary;
+        if (applied != null) {
+            return applied;
+        }
         return "zstdLevel=" + clampedEnv("CANVAS_REGION_ZSTD_LEVEL", 1, -5, 9)
             + " zstdWindowLog=" + clampedEnv("CANVAS_REGION_ZSTD_WINDOW_LOG", 18, 15, 20)
-            + " cacheBytes=" + clampedEnv("CANVAS_REGION_CACHE_BYTES", 2_097_152, 0, 16_777_216)
+            + " cacheBytes=" + clampedEnv("CANVAS_REGION_CACHE_BYTES", 1_048_576, 0, 16_777_216)
             + " swpFlushBytes=" + clampedEnv("CANVAS_REGION_SWP_FLUSH_BYTES", 4_194_304, 0, 268_435_456);
+    }
+
+    /**
+     * Apply `native-stream` tuning from canvas-server.yml to the process environment
+     * (env vars already set by the operator win). Must run before the first region open;
+     * called at the top of startup diagnostics, which precedes region storage use.
+     */
+    static void applyRegionTuningFromConfig() {
+        if (appliedTuningSummary != null) {
+            return;
+        }
+        try {
+            io.canvasmc.canvas.GlobalConfiguration config = io.canvasmc.canvas.GlobalConfiguration.getInstance();
+            if (config == null || config.nativeStream == null) {
+                return;
+            }
+            io.canvasmc.canvas.GlobalConfiguration.NativeStream tuning = config.nativeStream;
+            long level = effective("CANVAS_REGION_ZSTD_LEVEL", tuning.zstdLevel, -5, 9);
+            long windowLog = effective("CANVAS_REGION_ZSTD_WINDOW_LOG", tuning.zstdWindowLog, 15, 20);
+            long cacheBytes = effective("CANVAS_REGION_CACHE_BYTES", tuning.cacheBytes, 0, 16_777_216);
+            long swpFlushBytes = effective("CANVAS_REGION_SWP_FLUSH_BYTES", tuning.swpFlushBytes, 0, 268_435_456);
+            appliedTuningSummary = "zstdLevel=" + level + " zstdWindowLog=" + windowLog
+                + " cacheBytes=" + cacheBytes + " swpFlushBytes=" + swpFlushBytes;
+            setenvIfAbsent("CANVAS_REGION_ZSTD_LEVEL", level);
+            setenvIfAbsent("CANVAS_REGION_ZSTD_WINDOW_LOG", windowLog);
+            setenvIfAbsent("CANVAS_REGION_CACHE_BYTES", cacheBytes);
+            setenvIfAbsent("CANVAS_REGION_SWP_FLUSH_BYTES", swpFlushBytes);
+        } catch (Throwable ignored) {
+            // Diagnostics are best-effort; native defaults/env still apply.
+        }
+    }
+
+    private static long effective(final String name, final long configValue, final long min, final long max) {
+        long value = clampedEnv(name, configValue, min, max);
+        return value;
+    }
+
+    private static void setenvIfAbsent(final String name, final long value) {
+        if (System.getenv(name) != null) {
+            return;
+        }
+        try {
+            var linker = java.lang.foreign.Linker.nativeLinker();
+            var symbol = linker.defaultLookup().find("setenv").orElse(null);
+            if (symbol == null) {
+                return;
+            }
+            var handle = linker.downcallHandle(symbol, java.lang.foreign.FunctionDescriptor.of(
+                java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.ADDRESS,
+                java.lang.foreign.ValueLayout.ADDRESS,
+                java.lang.foreign.ValueLayout.JAVA_INT));
+            try (var arena = java.lang.foreign.Arena.ofConfined()) {
+                handle.invokeExact(arena.allocateFrom(name), arena.allocateFrom(Long.toString(value)), 1);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static long clampedEnv(final String name, final long fallback, final long min, final long max) {
@@ -97,6 +162,9 @@ public final class NativeStreamLibrary {
     }
 
     private static Loaded loadOnce() {
+        if (platform().startsWith("windows")) {
+            return new Loaded(null, null, "unsupported", "", 0L, "unsupported OS: windows (Unix-only native layer: Linux/macOS)");
+        }
         try {
             String override = System.getProperty(LIBRARY_PROPERTY, "").trim();
             String source = override.isEmpty() ? "bundled (/native/" + platform() + "/" + libraryName(platform()) + ")" : "override (-D" + LIBRARY_PROPERTY + ")";
@@ -176,9 +244,7 @@ public final class NativeStreamLibrary {
     }
 
     private static String libraryName(final String platform) {
-        if (platform.startsWith("windows")) {
-            return "canvas_stream.dll";
-        }
+        // Unix-only native layer (see loadOnce); no Windows library is ever produced.
         if (platform.startsWith("macos")) {
             return "libcanvas_stream.dylib";
         }

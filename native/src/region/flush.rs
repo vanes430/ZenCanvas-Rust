@@ -141,6 +141,17 @@ pub(crate) fn rollback_flush(
 }
 
 pub(crate) fn flush_locked(r: &mut LinearRegion) -> i32 {
+    flush_locked_with(r, true)
+}
+
+pub(crate) fn flush_locked_with(r: &mut LinearRegion, allow_compact: bool) -> i32 {
+    let start = std::time::Instant::now();
+    let rc = flush_locked_inner(r, allow_compact);
+    record_flush_duration(start.elapsed());
+    rc
+}
+
+fn flush_locked_inner(r: &mut LinearRegion, allow_compact: bool) -> i32 {
     let any_dirty = r.dirty.iter().any(|&d| d != 0);
     if !any_dirty {
         if r.bucket_data.iter().any(|data| !data.is_empty()) {
@@ -259,7 +270,7 @@ pub(crate) fn flush_locked(r: &mut LinearRegion) -> i32 {
     for b in 0..LINEAR_BUCKETS {
         r.dirty[b] = 0;
         r.loaded[b] = 0;
-        r.bucket_data[b] = Vec::new();
+        r.set_bucket_data(b, Vec::new());
         for s in 0..LINEAR_SLOTS_PER_BUCKET {
             let idx = b * LINEAR_SLOTS_PER_BUCKET + s;
             r.in_swap[idx] = 0;
@@ -279,7 +290,7 @@ pub(crate) fn flush_locked(r: &mut LinearRegion) -> i32 {
     for &cl in &r.comp_lens {
         live += cl as u64;
     }
-    if r.file.is_some() && r.file_size > live * 2 + 4_194_304 {
+    if allow_compact && r.file.is_some() && r.file_size > live * 2 + 4_194_304 {
         let _ = compact_locked(r);
         match open_region_file(&r.path, r.sync) {
             Some(file) => r.file = Some(file),
@@ -353,6 +364,7 @@ pub(crate) fn compact_locked(r: &mut LinearRegion) -> bool {
     }
     // Persist the rename itself so a crash cannot resurrect the pre-compaction path.
     let _ = fsync_parent_dir(&r.path);
+    STATS_COMPACTION_COUNT.fetch_add(1, Ordering::Relaxed);
     r.offsets = new_offsets;
     r.file_size = new_off;
     true

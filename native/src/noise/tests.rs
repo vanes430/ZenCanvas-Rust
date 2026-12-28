@@ -90,6 +90,7 @@
     }
 
     #[test]
+    #[cfg(feature = "experimental-worldgen")]
     fn aquifer_refresh_dist_bounds_checked() {
         let packed = [0u16; 12];
         let mut res = [0u32; 4];
@@ -111,6 +112,7 @@
     }
 
     #[test]
+    #[cfg(feature = "experimental-worldgen")]
     fn biome_access_batch_matches_single() {
         let seed = 0x1234_5678_9ABC_DEF0i64;
         let xs = [0i32, -5, 17, 1024];
@@ -134,6 +136,7 @@
     }
 
     #[test]
+    #[cfg(feature = "experimental-worldgen")]
     fn biome_search_tree_picks_closer_leaf() {
         // 5 records of 32 bytes:
         // 0: unused
@@ -414,6 +417,7 @@
     }
 
     #[test]
+    #[cfg(feature = "experimental-worldgen")]
     fn tape_noise_weird_blended_match_batches() {
         let (bank_blob, _) = bank_with_normal_and_blended();
         let bank = cs_noise_bank_create(bank_blob.as_ptr(), bank_blob.len());

@@ -22,7 +22,7 @@ import java.util.Objects;
 public final class CanvasStreamAbi implements AutoCloseable {
     public static final int CS_ABI_VERSION = 1;
     public static final int CS_REGION_ABI_VERSION = 2;
-    public static final int CS_NOISE_ABI_VERSION = 1;
+    public static final int CS_NOISE_ABI_VERSION = 2;
     public static final int CS_NOISE_BANK_MAGIC = 0x424E5343;
     public static final int CS_NOISE_BANK_VERSION = 1;
     public static final int CS_WG_PROGRAM_MAGIC = 0x47575343;
@@ -70,6 +70,10 @@ public final class CanvasStreamAbi implements AutoCloseable {
     public record RegionChunk(int status, byte[] data, int version, int external) {
     }
 
+    /** Region runtime counters: flushes, compactions, cache evictions, global cached bytes, max flush µs. */
+    public record RegionStats(long flushCount, long compactionCount, long evictionCount, long globalCachedBytes, long maxFlushUs) {
+    }
+
     public record NbtDecodeResult(int status, byte[] slab, long slabLength, int rootType, int tagCount) {
     }
 
@@ -90,6 +94,7 @@ public final class CanvasStreamAbi implements AutoCloseable {
     private final MethodHandle cs_region_exists;
     private final MethodHandle cs_region_flush;
     private final MethodHandle cs_region_recover;
+    private final MethodHandle cs_region_stats;
     private final MethodHandle cs_region_file_exists;
     private final MethodHandle cs_noise_abi_version;
     private final MethodHandle cs_noise_bank_create;
@@ -142,6 +147,8 @@ public final class CanvasStreamAbi implements AutoCloseable {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
         cs_region_recover = downcall(lookup, "cs_region_recover",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+        cs_region_stats = downcall(lookup, "cs_region_stats",
+            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
         cs_region_file_exists = downcall(lookup, "cs_region_file_exists",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
@@ -447,6 +454,20 @@ public final class CanvasStreamAbi implements AutoCloseable {
             return (int) cs_region_recover.invokeExact(handle, retire);
         } catch (Throwable t) {
             throw rethrow("cs_region_recover", t);
+        }
+    }
+
+    public RegionStats cs_region_stats() {
+        long[] values = new long[5];
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocateFrom(ValueLayout.JAVA_LONG, values);
+            long written = (long) cs_region_stats.invokeExact(out, (long) values.length);
+            if (written > 0) {
+                MemorySegment.copy(out, ValueLayout.JAVA_LONG, 0L, values, 0, (int) Math.min(written, values.length));
+            }
+            return new RegionStats(values[0], values[1], values[2], values[3], values[4]);
+        } catch (Throwable t) {
+            throw rethrow("cs_region_stats", t);
         }
     }
 

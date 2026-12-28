@@ -19,6 +19,8 @@ pub(crate) struct LinearRegion {
     pub(crate) slot_off: [u64; LINEAR_SLOT_COUNT],
     pub(crate) in_swap: [u8; LINEAR_SLOT_COUNT],
     pub(crate) bucket_data: [Vec<u8>; LINEAR_BUCKETS],
+    pub(crate) last_used: [u64; LINEAR_BUCKETS],
+    pub(crate) use_tick: u64,
     pub(crate) file_size: u64,
     pub(crate) swap_file: Option<File>,
     pub(crate) swap_path: String,
@@ -27,9 +29,60 @@ pub(crate) struct LinearRegion {
 }
 
 impl LinearRegion {
+    /// Replace a bucket's cached bytes, keeping the global cache counter accurate.
+    pub(crate) fn set_bucket_data(&mut self, bi: usize, data: Vec<u8>) {
+        let old_len = self.bucket_data[bi].len() as i64;
+        let new_len = data.len() as i64;
+        self.bucket_data[bi] = data;
+        add_global_cached(new_len - old_len);
+    }
+
+    pub(crate) fn cached_bytes(&self) -> usize {
+        self.bucket_data.iter().map(Vec::len).sum()
+    }
+
+    pub(crate) fn touch(&mut self, bi: usize) {
+        self.use_tick += 1;
+        self.last_used[bi] = self.use_tick;
+    }
+
+    /// Evict the least-recently-used clean bucket; false when nothing is evictable.
+    pub(crate) fn evict_oldest_clean(&mut self) -> bool {
+        let mut victim: Option<usize> = None;
+        let mut victim_tick = u64::MAX;
+        for bi in 0..LINEAR_BUCKETS {
+            if self.dirty[bi] == 0 && self.loaded[bi] != 0 && !self.bucket_data[bi].is_empty() {
+                if self.last_used[bi] < victim_tick {
+                    victim_tick = self.last_used[bi];
+                    victim = Some(bi);
+                }
+            }
+        }
+        match victim {
+            Some(bi) => {
+                self.unload_bucket(bi);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Evict clean buckets oldest-first until this region is back under its cap.
+    pub(crate) fn evict_to_cap(&mut self) {
+        let cap = region_cache_bytes();
+        while self.cached_bytes() > cap {
+            if !self.evict_oldest_clean() {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn unload_bucket(&mut self, bi: usize) {
+        if !self.bucket_data[bi].is_empty() {
+            STATS_EVICTION_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         self.loaded[bi] = 0;
-        self.bucket_data[bi] = Vec::new();
+        self.set_bucket_data(bi, Vec::new());
         for s in 0..LINEAR_SLOTS_PER_BUCKET {
             let idx = bi * LINEAR_SLOTS_PER_BUCKET + s;
             if self.in_swap[idx] == 0 {
@@ -66,6 +119,7 @@ impl LinearRegion {
             return CS_ERR_INVALID_ARG;
         }
         if self.loaded[bi] != 0 {
+            self.touch(bi);
             return CS_OK;
         }
 
@@ -79,22 +133,23 @@ impl LinearRegion {
             }
         }
         if all_in_swap {
-            self.bucket_data[bi] = Vec::new();
+            self.set_bucket_data(bi, Vec::new());
             self.loaded[bi] = 1;
+            self.touch(bi);
             return CS_OK;
         }
 
-        let cached_bytes: usize = self.bucket_data.iter().map(Vec::len).sum();
-        if cached_bytes > region_cache_bytes() {
-            self.clear_clean_cache();
+        if self.cached_bytes() > region_cache_bytes() {
+            self.evict_to_cap();
         }
 
         let comp_len = self.comp_lens[bi] as u64;
         let raw_len = self.raw_lens[bi] as u64;
         let off = self.offsets[bi];
         if comp_len == 0 && raw_len == 0 {
-            self.bucket_data[bi] = Vec::new();
+            self.set_bucket_data(bi, Vec::new());
             self.loaded[bi] = 1;
+            self.touch(bi);
             return CS_OK;
         }
         if comp_len == 0 || raw_len == 0 {
@@ -186,9 +241,23 @@ impl LinearRegion {
                 }
             }
         }
-        self.bucket_data[bi] = raw;
+        self.set_bucket_data(bi, raw);
         self.loaded[bi] = 1;
+        self.touch(bi);
+        // Backstop: keep the cross-region total under the global cap (best-effort).
+        if global_cached_bytes() > GLOBAL_CACHE_CAP_BYTES {
+            evict_global_cache();
+        }
         CS_OK
+    }
+}
+
+impl Drop for LinearRegion {
+    fn drop(&mut self) {
+        let total: usize = self.bucket_data.iter().map(Vec::len).sum();
+        if total > 0 {
+            add_global_cached(-(total as i64));
+        }
     }
 }
 
@@ -247,6 +316,15 @@ pub(crate) fn replay_swap(r: &mut LinearRegion) -> bool {
         r.dirty[idx >> 6] = 1;
         pos = end;
     }
+    if pos < size {
+        // Torn tail: a partial last record must not survive for a later append to
+        // collide with. Truncate it away (best-effort fsync follows).
+        if let Some(swap_file) = r.swap_file.as_ref() {
+            if ftruncate_file(swap_file, pos) {
+                let _ = fsync_file(swap_file);
+            }
+        }
+    }
     r.swap_size = pos;
     true
 }
@@ -257,6 +335,7 @@ pub(crate) fn open_linear_impl(
     sync: bool,
     _version_id: i32,
 ) -> Option<LinearRegion> {
+    unlink_quiet(&format!("{}.tmp", path));
     let file = open_region_file(&path, sync)?;
     let current_size = file_size(&file)?;
     let mut offsets = [0u64; LINEAR_BUCKETS];
@@ -308,6 +387,8 @@ pub(crate) fn open_linear_impl(
         slot_off: [0u64; LINEAR_SLOT_COUNT],
         in_swap: [0u8; LINEAR_SLOT_COUNT],
         bucket_data: std::array::from_fn(|_| Vec::new()),
+        last_used: [0; LINEAR_BUCKETS],
+        use_tick: 0,
         file_size: total_size,
         swap_file: Some(swap_file),
         swap_path,
@@ -341,10 +422,11 @@ pub(crate) fn put_locked(r: &mut LinearRegion, x: i32, z: i32, data: &[u8]) -> i
     put_le32(&mut hdr, 4, idx32);
     put_le32(&mut hdr, 8, payload_len as u32);
     hdr[12] = ver;
-    if pwrite_slice(swap_file, &hdr, off).is_err() {
-        return CS_ERR_IO;
-    }
-    if payload_len > 0 && pwrite_slice(swap_file, &data[5..], off + LINEAR_SWAP_HDR).is_err() {
+    if payload_len > 0 {
+        if pwritev_parts(swap_file, &[&hdr, &data[5..]], off).is_err() {
+            return CS_ERR_IO;
+        }
+    } else if pwrite_slice(swap_file, &hdr, off).is_err() {
         return CS_ERR_IO;
     }
     r.swap_size = off + LINEAR_SWAP_HDR + payload_len;
@@ -358,7 +440,8 @@ pub(crate) fn put_locked(r: &mut LinearRegion, x: i32, z: i32, data: &[u8]) -> i
     // bucket) leaves the journal intact and readable, so preserve put semantics.
     let threshold = swp_flush_bytes();
     if threshold > 0 && r.swap_size >= threshold as u64 {
-        let _ = flush_locked(r);
+        // Auto-flush stays fast: never compact on this path (Q17).
+        let _ = flush_locked_with(r, false);
     }
     CS_OK
 }

@@ -27,7 +27,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * compiled tapes.</p>
  */
 public final class NoiseNative {
-    public static final int ABI_VERSION = 1;
+    public static final int ABI_VERSION = 2;
     public static final String LIBRARY_PROPERTY = "canvas.stream.library";
     public static final String VERIFY_PROPERTY = "canvas.stream.noise.verify";
     public static final boolean VERIFY = Boolean.parseBoolean(System.getProperty(VERIFY_PROPERTY, "false").trim());
@@ -37,6 +37,7 @@ public final class NoiseNative {
     public static final int ERR_TOO_LARGE = -7;
     public static final int ERR_INTERNAL = -8;
 
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(NoiseNative.class);
     private static final Linker LINKER = Linker.nativeLinker();
     private static final boolean AVAILABLE;
     private static final String STATUS;
@@ -144,8 +145,13 @@ public final class NoiseNative {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment segment = arena.allocate(blob.length);
             MemorySegment.copy(blob, 0, segment, ValueLayout.JAVA_BYTE, 0L, blob.length);
-            return (long) BANK_CREATE.invokeExact(segment, (long) blob.length);
+            long handle = (long) BANK_CREATE.invokeExact(segment, (long) blob.length);
+            if (handle == 0L) {
+                LOGGER.warn("cs_noise_bank_create rejected a {}-byte blob; native noise bank unavailable", blob.length);
+            }
+            return handle;
         } catch (Throwable t) {
+            LOGGER.warn("cs_noise_bank_create failed for a {}-byte blob: {}", blob.length, t.toString());
             return 0L;
         }
     }
@@ -246,11 +252,20 @@ public final class NoiseNative {
             return ERR_TOO_LARGE;
         }
 
+        boolean releaseFlat = false;
+        boolean releaseOut = false;
+        boolean releaseWork = false;
         final double[][] lastFlatOwner = s.flatOwner == null ? null : s.flatOwner.get();
         if (lastFlatOwner != flatCaches || s.packedFlatSize != flatSize || s.packedFlatCount != flatCount) {
             if (flatCount > 0) {
                 if (neededFlat > s.flatCapacity) {
-                    long newCapacity = Math.max(neededFlat, Math.max(256L, s.flatCapacity * 2L));
+                    long newCapacity;
+                    if (neededFlat > MAX_RETAINED_FLAT_ELEMENTS) {
+                        newCapacity = neededFlat;
+                        releaseFlat = true;
+                    } else {
+                        newCapacity = Math.max(neededFlat, Math.max(256L, s.flatCapacity * 2L));
+                    }
                     if (newCapacity > (Integer.MAX_VALUE / 8L)) {
                         return ERR_TOO_LARGE;
                     }
@@ -262,6 +277,10 @@ public final class NoiseNative {
                 for (int i = 0; i < flatCount; i++) {
                     double[] values = flatCaches[i];
                     if (values == null || values.length != planeInt) {
+                        if (releaseFlat) {
+                            s.flatCaches = MemorySegment.NULL;
+                            s.flatCapacity = 0L;
+                        }
                         return ERR_INVALID_ARG;
                     }
                     MemorySegment.copy(values, 0, s.flatCaches, ValueLayout.JAVA_DOUBLE, (long) i * plane * 8L, planeInt);
@@ -273,7 +292,13 @@ public final class NoiseNative {
         }
 
         if (n > 0 && n > s.outCapacity) {
-            long newCapacity = Math.max((long) n, Math.max(256L, s.outCapacity * 2L));
+            long newCapacity;
+            if (n > MAX_RETAINED_OUT_ELEMENTS) {
+                newCapacity = n;
+                releaseOut = true;
+            } else {
+                newCapacity = Math.max((long) n, Math.max(256L, s.outCapacity * 2L));
+            }
             if (newCapacity > (Integer.MAX_VALUE / 8L)) {
                 return ERR_TOO_LARGE;
             }
@@ -282,7 +307,13 @@ public final class NoiseNative {
         }
 
         if (requiredScratchBytes > s.workCapacity) {
-            long newCapacity = Math.max(requiredScratchBytes, Math.max(4096L, s.workCapacity * 2L));
+            long newCapacity;
+            if (requiredScratchBytes > MAX_RETAINED_WORK_BYTES) {
+                newCapacity = requiredScratchBytes;
+                releaseWork = true;
+            } else {
+                newCapacity = Math.max(requiredScratchBytes, Math.max(4096L, s.workCapacity * 2L));
+            }
             if (newCapacity > Integer.MAX_VALUE) {
                 return ERR_TOO_LARGE;
             }
@@ -294,7 +325,7 @@ public final class NoiseNative {
         final MemorySegment outSegment = n == 0 ? MemorySegment.NULL : s.out;
         final MemorySegment workSegment = requiredScratchBytes == 0L ? MemorySegment.NULL : s.work;
 
-        final int status;
+        int status;
         try {
             status = (int) SLICE_EVAL.invokeExact(
                 bankHandle, programHandle,
@@ -306,14 +337,34 @@ public final class NoiseNative {
                 workSegment, requiredScratchBytes
             );
         } catch (Throwable t) {
-            return ERR_INTERNAL;
+            status = ERR_INTERNAL;
         }
 
         if (status == OK && n > 0) {
             MemorySegment.copy(s.out, ValueLayout.JAVA_DOUBLE, 0L, out, 0, n);
         }
+        if (releaseFlat) {
+            s.flatCaches = MemorySegment.NULL;
+            s.flatCapacity = 0L;
+            s.flatOwner = null;
+            s.packedFlatSize = -1;
+            s.packedFlatCount = -1;
+        }
+        if (releaseOut) {
+            s.out = MemorySegment.NULL;
+            s.outCapacity = 0L;
+        }
+        if (releaseWork) {
+            s.work = MemorySegment.NULL;
+            s.workCapacity = 0L;
+        }
         return status;
     }
+
+    // Retained per-thread scratch caps; larger one-off buffers are transient (released after the call).
+    private static final long MAX_RETAINED_FLAT_ELEMENTS = 262_144L;
+    private static final long MAX_RETAINED_OUT_ELEMENTS = 65_536L;
+    private static final long MAX_RETAINED_WORK_BYTES = 4_194_304L;
 
     private static final class Scratch {
         // Each segment is backed by its own Arena.ofAuto() so capacity growth frees old buffers

@@ -60,7 +60,7 @@ public final class NoiseParitySmoke {
         Native nat = Native.load(explicit);
         try {
             int abi = nat.noiseAbiVersion();
-            if (abi != 1) throw new AssertionError("cs_noise_abi_version()=" + abi + ", expected 1");
+            if (abi != 2) throw new AssertionError("cs_noise_abi_version()=" + abi + ", expected 2");
             BankData data = buildBank();
             byte[] bankBlob = data.serialize();
             long bank = nat.createBank(bankBlob);

@@ -378,3 +378,115 @@ Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`,
 - [x] Fix `AUD-17`: Pindahkan & perluas test Rust ke `region/tests.rs`, `noise/tests.rs`, `nbt/tests.rs`, `ffi_tests.rs` (concurrency, crash recovery, MUTF-8/NBT, noise tape opcodes, hostile FFI) + opsional `ConcurrentStreamSmoke.java`.
 - [x] Fix `AUD-18`: Compaction otomatis di `flush_locked` untuk region 24/7 (`> live * 2 + 4 MiB`), tampilkan konfigurasi aktif `CANVAS_REGION_*` di startup log, dan perketat assertion `masterBefore` di `RegionStreamSmoke.java`.
 - [x] Verifikasi ulang: `cargo test --offline`, `native/build.sh`, dan smoke test Java.
+
+---
+
+## Keputusan & Jawaban Audit untuk Pekerja (Q1–Q35)
+
+> **Status implementasi**: Keputusan kode (Q5 ABI v2, Q8 torn-tail truncate, Q10 `.tmp` cleanup, Q15 `pwritev`, Q17 `allow_compact`, Q21 cap raw 64 MiB, Q22/Q28 cache 1 MiB + LRU + global 256 MiB, Q30 config `nativeStream` di canvas-server.yml + env override, Q32 `cs_region_stats`, Q34 feature-gating `region/noise/nbt/experimental-worldgen`) sudah dikerjakan; keputusan perilaku/no-op (Q12–14, Q16, Q18, Q20, Q23–25, Q27) dikonfirmasi sesuai kode berjalan; kualifikasi manual (Q6 fuzz 15m/target, Q7 power-loss, Q31 kill-loop 100×/soak 2–4 jam) tetap checklist rilis, bukan gate CI.
+>
+> Semua angka di bawah adalah **keputusan baseline target** untuk server produksi Folia/Canvas (multi-region, Linux x64/arm64, SSD/NVMe) dengan prioritas: **stabil > RAM terkendali > CPU ringan > ukuran disk kecil**.
+
+### A. Target & Batasan Global
+
+1. **Region terbuka tipikal & worst-case**:
+   - **Tipikal**: `100–256` region terbuka (mengikuti `RegionFileCache` cap vanilla/Paper ~256 per dimensi).
+   - **Worst-case** (multi-dimensi + banyak player tersebar): **`512–1.024` region**.
+   - **Keputusan**: Cap per-region (`1 MiB`) masih aman untuk ≤256 region, tetapi untuk worst-case 1.024 region harus ada **budget RAM global** (target: **total native bucket cache ≤ `256 MiB`**; idealnya `128 MiB` untuk server ≤8 GiB RAM, `256 MiB` untuk server ≥16 GiB RAM).
+2. **Budget RAM proses total & porsi native cache**:
+   - **Target server**: total proses `8–16 GiB` (mis. `-Xmx6G`–`12G` + `2–4 GiB` headroom OS/off-heap/native).
+   - **Porsi native layer**: total off-heap `libcanvas_stream` (bucket cache + TLS Zstd + noise banks/tapes) **≤ `256–384 MiB`**, dengan porsi bucket cache **≤ `192–256 MiB`**.
+3. **Latency budget save chunk & auto-flush**:
+   - **Target p99 `cs_region_put` (normal)**: **≤ `0.5 ms`** (tanpa `O_DSYNC`), **≤ `5 ms`** (dengan `O_DSYNC` di NVMe).
+   - **Target p99 flush**: **≤ `25 ms`** per region.
+   - **Keputusan auto-flush `4 MiB`**: Boleh tetap inline di `put_locked` **karena** di Paper/Folia `RegionFile.write()` sudah berjalan di **region I/O worker thread** (bukan tick thread utama). Syaratnya: threshold default tetap `4 MiB` (hanya flush 1–3 bucket, ~3–15 ms) dan **tidak** menjalankan compaction di dalam auto-flush (lihat Q17).
+4. **Hardware target baseline**:
+   - **CPU**: `4–16` vCPU/core (x86_64 AVX2 / arm64 NEON).
+   - **Storage**: **NVMe / SATA SSD** (asumsi server Minecraft modern). Untuk HDD (edge case), operator wajib `sync-chunk-writes=false` di `server.properties`.
+
+### B. Stabilitas & Correctness
+
+5. **ABI versioning (`cs_noise_abi_version`)**:
+   - **Keputusan**: **YA, bump `cs_noise_abi_version` ke `2`**. Wajib cek `cs_noise_abi_version == 2` di `NoiseNative` **dan** `DivineWorldgenNative` agar override `-Dcanvas.stream.library` lama ditolak secara eksplisit saat startup (bukan crash di runtime).
+6. **Fuzzing parser blob (bank / program / NBT wire)**:
+   - **Keputusan**: **Unit test cukup untuk CI harian**, tetapi **wajib jalankan `cargo-fuzz` minimal `15 menit` per target (`parse_bank`, `parse_program`, `validate_wire`, `ensure_loaded`) sebelum tag rilis mayor** (tidak perlu jadi gate setiap commit).
+7. **Simulasi power-loss (`dm-flakey`)**:
+   - **Keputusan**: **Tidak wajib di CI** (butuh root/kernel module), cukup jadi **manual release-qualification test 1× sebelum rilis mayor**. Yang wajib di CI adalah fault-injection unit test (simulasi `pwrite`/`fsync` error & `.swp` terpotong).
+8. **`.swp` dengan torn tail record di `replay_swap`**:
+   - **Temuan nyata**: Jika `replay_swap` berhenti di `pos < size` dan tidak men-truncate `.swp`, lalu `put_locked` menulis record baru yang *lebih pendek* dari sisa torn record lalu crash sebelum flush, `replay_swap` berikutnya akan membaca sisa byte lama di belakang record baru (risiko false magic `SWP1` / korup).
+   - **Keputusan**: **Wajib panggil `ftruncate_file(swap_file, pos)` di akhir `replay_swap` bila `pos < size`** (diikuti `fsync_file(swap_file)` best-effort).
+9. **Read-back verification setelah header rollback**:
+   - **Keputusan**: **Tidak perlu read-back**. `pwrite` header lama + `fsync` sebelum `ftruncate` sudah cukup (jika disk sedang gagal I/O, read-back pun bisa ikut gagal atau membaca page cache). Yang terpenting `.swp` tetap utuh dan `r.offsets` kembali ke `saved_*`.
+10. **File `.tmp` sisa compaction yang gagal**:
+    - **Keputusan**: **Bersihkan saat `open_linear_impl`** dengan `unlink_quiet(&format!("{}.tmp", path))` sebelum membuka/replay. Murah (1 syscall) dan mencegah `.tmp` yatim menumpuk.
+11. **Dukungan Windows**:
+    - **Keputusan**: **Resmi Unix-only (Linux/macOS)**. Hapus branch `windows` / `.dll` yang menyesatkan di `NativeStreamLibrary.java` dan kembalikan pesan error eksplisit `"unsupported OS: windows (Unix-only)"`. Jangan setengah-setengah mendukung Windows.
+12. **`libzstd` dynamic vs static**:
+    - **Keputusan**: **Tetap dynamic `dlopen` dari sistem** untuk sekarang (menjaga binary `.so` super kecil ~150 KiB, tanpa build C toolchain tambahan, fail-fast saat open sudah rapi). Pertimbangkan static link `zstd-sys` **hanya** jika banyak laporan user distro minimal tanpa `libzstd1`.
+
+### C. CPU & Latensi Hot Path
+
+13. **Granularitas lock per region (`Mutex<LinearRegion>`)**:
+    - **Keputusan**: **Pertahankan 1 `Mutex<LinearRegion>` per file**. Di Paper/Folia, akses ke satu `RegionFile` sudah diserialisasi oleh I/O thread/lock per-region di sisi Java; memecah lock per-bucket menambah kompleksitas tinggi (koordinasi `file_size`, `swap_size`, `header`) dengan gain kecil.
+14. **Contention `RwLock<HashMap>` global**:
+    - **Keputusan**: **Jangan dioptimasi lebih lanjut tanpa data profiling (`perf` / JFR)**. `RwLock` sudah menghilangkan bottleneck eksklusif `Mutex`. Ukur dulu di load test ≥8 thread sebelum mempertimbangkan sharded table.
+15. **`2× pwrite` di `put_locked`**:
+    - **Keputusan**: **Cukup gabungkan header + payload dalam 1× `pwritev` (vectored I/O)** untuk memotong 50% syscall tanpa copy memori dan tanpa menambah kompleksitas write-buffer in-memory (yang merusak crash-safety `.swp`).
+16. **Kebijakan `O_DSYNC` (`sync` flag)**:
+    - **Keputusan**: **Ikuti `server.properties` (`sync-chunk-writes`) seperti vanilla** — diteruskan lewat parameter `sync` pada `RegionFile`. Default server produksi direkomendasikan `sync-chunk-writes=false` (mengandalkan `fsync` saat `flush()`), sementara `true` tersedia untuk operator yang memilih durability per-chunk.
+17. **Waktu eksekusi auto-compaction**:
+    - **Keputusan**: **Jangan jalankan compaction di dalam auto-flush `put_locked`!** Pisahkan flag `allow_compact: bool`:
+      - Auto-flush di `put_locked` → `allow_compact = false` (harus cepat, zero write-amp tambahan).
+      - Explicit `cs_region_flush` (save-all) atau `cs_region_close` → `allow_compact = true`.
+18. **Threshold auto-flush `4 MiB` total `.swp`**:
+    - **Keputusan**: **Tetap berbasis total `r.swap_size >= 4 MiB`**. Karena `.swp` hanya punya satu pointer append dan harus di-truncate menyeluruh setelah semua dirty bucket ter-commit, flush parsial per bucket tidak bisa men-truncate `.swp`. Ambang `4 MiB` sudah sederhana dan efektif.
+19. **Java `NoiseNative.evalSlice` copy `flatCaches`**:
+    - **Keputusan**: **Sudah optimal** (identity-cache `WeakReference<double[][]>` hanya menyalin sekali per chunk, bukan per slice). **Ya**, audit berikutnya sebaiknya juga menyentuh sisi Java (terutama cap ukuran `NoiseNative.Scratch` agar tidak menahan peak selamanya).
+20. **Bit-exact parity pada noise**:
+    - **Keputusan**: **Mutlak bit-exact selamanya**. Minecraft worldgen sangat sensitif terhadap perbedaan 1 ULP (bisa mengubah batas biome/gua/struktur antar seed). Jangan tambahkan jalur non-parity.
+
+### D. RAM
+
+21. **Cap raw bucket `256 MiB`**:
+    - **Keputusan**: **Turunkan default cap ke `64 MiB`** (64 chunk × rata-rata 100 KiB = ~6.4 MiB; bahkan 64 chunk NBT sangat padat jarang lewat 32–48 MiB). Pertahankan tetap bisa dioverride jika perlu, tapi `64 MiB` jauh lebih aman melawan file korup / OOM spike daripada `256 MiB`.
+22. **Eviction cache (`clear-all` vs LRU)**:
+    - **Keputusan**: **Ganti ke LRU ringan (per-region atau global)** jika memakai budget RAM global (Q1). Untuk tahap cepat, simpan `last_used: [u64; 16]` (16 bucket saja — O(16) scan tanpa heap allocation!) dan evict bucket *clean* tertua satu per satu sampai `cached_bytes <= cap`, bukan wipe seluruh bucket clean sekaligus.
+23. **TLS `Encoder` / `DStream` per thread**:
+    - **Keputusan**: **Tetap TLS**. I/O worker pool Paper/Folia jumlahnya kecil & tetap (`2–8` thread), jadi total RAM TLS hanya `~4–12 MiB` total proses. Pooling lintas thread justru menambah lock contention.
+24. **Bucket yang baru di-flush (`bucket_data`)**:
+    - **Keputusan**: **Langsung buang (`unload_bucket`) seperti sekarang**. Chunk yang baru saja di-flush biasanya sedang unload/save, bukan hot-read; membuangnya menjaga RSS tetap rendah.
+25. **Cap handle di registry `Bank` / `Program`**:
+    - **Keputusan**: **Tidak perlu hard cap** (lifecycle sudah dijaga `Cleaner` + `ReentrantReadWriteLock` di Java, dan jumlah `RandomState` per server sangat kecil: 1 per dimensi). Cukup log warning di Java jika `Bank.create` gagal.
+26. **Monitoring RSS native**:
+    - **Keputusan**: **Cukup startup log + 1 export ringan `cs_region_stats`** (lihat Q32) daripada parsing `/proc/self/status` dari dalam Rust. RSS proses bisa dibaca langsung dari OS / JFR / Spark.
+
+### E. Tuning yang Belum Punya Angka
+
+27. **Preset Zstd default resmi**:
+    - **Keputusan**: **Balanced (`level = 1`, `windowLog = 18`) tetap default resmi**. Ultra-Light (`level = -1`, `windowLog = 17`) disediakan sebagai preset opsional via env/config. Wajib jalankan microbench di hardware target (ukur ms/flush + rasio kompresi pada 1 region nyata) saat rilis untuk memvalidasi angka.
+28. **`CANVAS_REGION_CACHE_BYTES` default**:
+    - **Keputusan**: **Turunkan default per-region ke `1 MiB` (`1_048_576`)** + tambahkan **eviction LRU per-bucket** (Q22) dan **cap global `256 MiB`** (via `AtomicUsize` counter total cached bytes lintas semua `LinearRegion`). Dengan begitu 500–1.000 region tetap terkunci ≤ `256 MiB`!
+29. **Threshold compaction `live * 2 + 4 MiB`**:
+    - **Keputusan**: **Setuju pertahankan `live * 2 + 4 MiB` untuk `cs_region_flush` (explicit)** dan **`live + live / 4 + 1 MiB` untuk `cs_region_close`**, dengan syarat Q17 (tidak jalan saat auto-flush `put_locked`). Angka ini mencegah write-amp berlebihan sambil membatasi bloat file 24/7 maksimal ~2× ukuran live.
+30. **Env var vs `canvas-server.yml`**:
+    - **Keputusan**: **Env var tetap didukung sebagai override**, dan untuk rilis produksi **ekspos juga di `canvas-server.yml`** (diteruskan saat init / sebelum open pertama) serta tampilkan di `/canvas` diagnostics agar discoverable oleh operator server.
+
+### F. Testing & Observability untuk Rilis
+
+31. **Kriteria terukur "stabil untuk rilis"**:
+    - `cargo test --offline` **100% pass** (termasuk multi-thread stress & crash recovery).
+    - Semua smoke test Java **100% pass** pada binary release.
+    - **Kill-loop test**: `100` iterasi random write + `SIGKILL` + reopen + verifikasi integritas data = **0 korupsi**.
+    - **Soak test**: `2–4 jam` server aktif (worldgen + chunk save/unload berulang) dengan RSS native stabil (tidak naik terus / no leak).
+    - **Fuzzing** (`parse_bank`, `parse_program`, `validate_wire`, `ensure_loaded`): `15 menit` per target = **0 crash/panic**.
+    - **Sign-off**: Maintainer repo (`vanes430`) setelah semua angka di atas hijau.
+32. **Metrics runtime**:
+    - **Keputusan**: Tambahkan **1 fungsi ringan `cs_region_stats`** (atomic counters tanpa lock: total flush, total compaction, total cache eviction, total bytes cached global, max flush duration µs) untuk diekspos ke `/canvas` diagnostics atau Spark/JMX. Tidak perlu histogram berat di dalam Rust.
+33. **Benchmark regresi di CI**:
+    - **Keputusan**: **Advisory saja** (`continue-on-error: true`). Runner GitHub Actions (`ubuntu-latest`) punya jitter CPU tinggi sehingga gate ketat akan sering false-fail.
+34. **Surface mati (`cs_wg_*_batch`, `nbt`, `CanvasStreamAbi`)**:
+    - **Keputusan**: **Pertahankan di repo tapi pisahkan dengan Cargo feature** (mis. `default = ["region", "noise"]`, feature opsional `"nbt"` dan `"experimental-worldgen"` untuk smoke/parity test). Dengan begitu binary rilis produksi tetap ramping, attack surface minimal, tapi kode parity tetap terjaga dan dites di CI dengan `--all-features`.
+35. **Top 3 Perbaikan Berikutnya (Dampak Terbesar ke Stabilitas / CPU / RAM)**:
+    1. **Stabilitas (Critical)**: **Bump `cs_noise_abi_version` ke `2`** (Q5) + **`ftruncate` torn tail di `replay_swap`** (Q8) + **hapus `.tmp` yatim saat open** (Q10) + **pisahkan `allow_compact` agar auto-flush tidak memicu compaction** (Q17).
+    2. **RAM (High)**: **Global cache budget `≤ 256 MiB` (`AtomicUsize`) + default per-region `1 MiB` + LRU eviction per-bucket** (Q1, Q22, Q28) + turunkan `LINEAR_MAX_RAW_BUCKET` ke `64 MiB` (Q21).
+    3. **CPU / I/O (Medium)**: **Gabungkan `2× pwrite` di `put_locked` menjadi `1× pwritev`** (Q15) + **Cargo feature-gating surface belum terpakai** (Q34) + **`cs_region_stats` atomic counters** (Q32).

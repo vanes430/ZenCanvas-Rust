@@ -23,7 +23,7 @@ use crate::{CS_OK, CS_ERR_CORRUPT, CS_ERR_INTERNAL,
     CS_ERR_INVALID_ARG, CS_ERR_IO, CS_ERR_NOT_FOUND, CS_ERR_TOO_LARGE};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const CS_REGION_ABI_VERSION: u32 = 2;
@@ -34,8 +34,8 @@ const LINEAR_HEADER_BYTES: u64 = 512;
 const LINEAR_BUCKETS: usize = 16;
 const LINEAR_SLOTS_PER_BUCKET: usize = 64;
 const LINEAR_SLOT_COUNT: usize = 1024;
-const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456;
-const LINEAR_DEFAULT_CACHE_BYTES: usize = 2_097_152;
+const LINEAR_MAX_RAW_BUCKET: u64 = 67_108_864;
+const LINEAR_DEFAULT_CACHE_BYTES: usize = 1_048_576;
 const LINEAR_SWAP_MAGIC: u32 = 0x3150_5753;
 const LINEAR_SWAP_HDR: u64 = 16;
 
@@ -81,6 +81,69 @@ pub(crate) fn region_cache_bytes() -> usize {
             16_777_216,
         ) as usize
     })
+}
+
+/// Hard cap for total uncompressed bucket-cache bytes across ALL open regions
+/// (256 MiB). Individual regions additionally respect `region_cache_bytes()`.
+pub(crate) const GLOBAL_CACHE_CAP_BYTES: usize = 268_435_456;
+
+pub(crate) static GLOBAL_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn global_cached_bytes() -> usize {
+    GLOBAL_CACHED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Adjust the global cached-bytes counter by a signed delta (saturating at 0).
+pub(crate) fn add_global_cached(delta: i64) {
+    if delta >= 0 {
+        GLOBAL_CACHED_BYTES.fetch_add(delta as usize, Ordering::Relaxed);
+    } else {
+        let sub = (-delta) as usize;
+        let mut cur = GLOBAL_CACHED_BYTES.load(Ordering::Relaxed);
+        while let Err(actual) = GLOBAL_CACHED_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(sub),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
+    }
+}
+
+/// Evict oldest clean buckets from other regions until the global cache is back
+/// under cap. Uses try_lock so it never blocks or deadlocks against peers.
+pub(crate) fn evict_global_cache() {
+    while global_cached_bytes() > GLOBAL_CACHE_CAP_BYTES {
+        let regions: Vec<Arc<Mutex<LinearRegion>>> = {
+            let table = read_table();
+            table.values().cloned().collect()
+        };
+        let mut progress = false;
+        for arc in regions {
+            if let Ok(mut guard) = arc.try_lock() {
+                if guard.evict_oldest_clean() {
+                    progress = true;
+                    break;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+}
+
+// Lightweight runtime counters for `cs_region_stats` (no locks on the hot path).
+pub(crate) static STATS_FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STATS_COMPACTION_COUNT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STATS_EVICTION_COUNT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STATS_MAX_FLUSH_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_flush_duration(duration: std::time::Duration) {
+    STATS_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
+    let us = duration.as_micros() as u64;
+    STATS_MAX_FLUSH_US.fetch_max(us, Ordering::Relaxed);
 }
 
 /// Journal auto-flush threshold in bytes
@@ -373,6 +436,32 @@ pub extern "C" fn cs_region_recover(handle: u64, retire: c_int) -> i32 {
             let exists = read_table().contains_key(&handle);
             if exists { CS_OK } else { CS_ERR_INVALID_ARG }
         }
+    })
+}
+
+
+/// Lightweight region counters for diagnostics: writes up to `out_capacity` values
+/// `[flush_count, compaction_count, eviction_count, global_cached_bytes, max_flush_us]`
+/// into `out` and returns the number written (0 for a null/short sink).
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_region_stats(out: *mut u64, out_capacity: usize) -> usize {
+    crate::ffi_guard(0usize, || {
+        if out.is_null() || out_capacity == 0 {
+            return 0;
+        }
+        let values = [
+            STATS_FLUSH_COUNT.load(Ordering::Relaxed),
+            STATS_COMPACTION_COUNT.load(Ordering::Relaxed),
+            STATS_EVICTION_COUNT.load(Ordering::Relaxed),
+            global_cached_bytes() as u64,
+            STATS_MAX_FLUSH_US.load(Ordering::Relaxed),
+        ];
+        let n = out_capacity.min(values.len());
+        // SAFETY: Caller guarantees `out` is valid for `out_capacity` writable u64s.
+        unsafe {
+            std::ptr::copy_nonoverlapping(values.as_ptr(), out, n);
+        }
+        n
     })
 }
 

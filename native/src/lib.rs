@@ -6,11 +6,14 @@
 #[cfg(not(unix))]
 compile_error!("canvas_stream native layer requires Unix (Linux/macOS); Windows is not supported");
 
+#[cfg(feature = "region")]
 mod region;
+#[cfg(feature = "noise")]
 mod noise;
+#[cfg(feature = "nbt")]
 mod nbt;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "region", feature = "noise", feature = "nbt", feature = "experimental-worldgen"))]
 mod ffi_tests;
 
 use std::cell::RefCell;

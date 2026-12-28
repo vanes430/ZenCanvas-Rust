@@ -82,11 +82,11 @@ jobs:
           "$HOME/.forge/bin/forge" doctor
 
       - name: Rust unit tests
-        run: cargo test --manifest-path native/Cargo.toml
+        run: cargo test --all-features --manifest-path native/Cargo.toml
 
       - name: Rust clippy (advisory)
         continue-on-error: true
-        run: cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --all-features --manifest-path native/Cargo.toml --all-targets -- -D warnings
 
       - name: Apply patches
         run: |

@@ -44,10 +44,12 @@ fi
 DEST="$OUT/$os-$arch"
 mkdir -p "$DEST"
 cd "$ROOT"
-if [ -n "$FORGE" ]; then
-  "$FORGE" build --release
+# Cargo directly (not Forge) so feature selection is honored: production builds pass
+# CANVAS_NATIVE_FEATURES=region,noise; CI/smoke builds get --all-features.
+if [ -n "${CANVAS_NATIVE_FEATURES:-}" ]; then
+  cargo build --release --no-default-features --features "$CANVAS_NATIVE_FEATURES"
 else
-  cargo build --release
+  cargo build --release --all-features
 fi
 SRC="$ROOT/target/release/$LIB"
 if [ ! -f "$SRC" ]; then

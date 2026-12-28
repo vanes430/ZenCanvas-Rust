@@ -58,6 +58,7 @@ pub(crate) struct Blended {
     pub(crate) main: Perlin,
 }
 
+#[allow(dead_code)] // improved/perlin are only read by the experimental batch exports
 pub(crate) struct Bank {
     pub(crate) improved: Vec<Improved>,
     pub(crate) perlin: Vec<Perlin>,

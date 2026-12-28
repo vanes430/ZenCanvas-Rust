@@ -16,7 +16,7 @@ ZenCanvas-Rust's native layer is written in **Rust** and built with
 - Buckets larger than 256 MiB uncompressed are rejected at flush before any master write; failed
   flushes and failed closes preserve the `.swp` journal.
 - Flush tuning via env vars (clamped, cached at first use): `CANVAS_REGION_ZSTD_LEVEL` (default 1, -5..=9),
-  `CANVAS_REGION_ZSTD_WINDOW_LOG` (default 18, 15..=20), `CANVAS_REGION_CACHE_BYTES` (default 2 MiB, 0..=16 MiB),
+  `CANVAS_REGION_ZSTD_WINDOW_LOG` (default 18, 15..=20), `CANVAS_REGION_CACHE_BYTES` (default 1 MiB, 0..=16 MiB; global cache cap 256 MiB),
   `CANVAS_REGION_SWP_FLUSH_BYTES` (default 4 MiB, 0 disables auto-flush of the journal in `cs_region_put`).
 - Java is format-blind: `RegionFile` exchanges raw NBT streams and `RegionFileStorage` uses
   `.b_linear` unconditionally. There is no Anvil engine, no zlib codec, and no format flag in the

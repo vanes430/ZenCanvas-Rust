@@ -11,13 +11,16 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::{CS_OK, CS_ERR_CORRUPT, CS_ERR_INTERNAL,
     CS_ERR_INVALID_ARG, CS_ERR_IO, CS_ERR_NOT_FOUND, CS_ERR_TOO_LARGE};
 
+#[cfg(feature = "experimental-worldgen")]
 mod divine;
 mod math;
 mod model;
 mod tape;
 
 #[allow(unused_imports)]
-pub(crate) use self::{divine::*, math::*, model::*, tape::*};
+#[cfg(feature = "experimental-worldgen")]
+pub(crate) use self::divine::*;
+pub(crate) use self::{math::*, model::*, tape::*};
 
 // ------------------------------------------------------------------ handle registries
 
@@ -96,7 +99,8 @@ pub extern "C" fn cs_noise_abi_version() -> u32 {
 }
 
 fn cs_noise_abi_version_inner() -> u32 {
-    1
+    // v2: cs_wg_aquifer_refresh_dist gained the packed_pos_len parameter (AUD-01/AUD-11).
+    2
 }
 
 #[unsafe(no_mangle)]
@@ -299,6 +303,7 @@ fn cs_wg_slice_eval_inner(
 // ------------------------------------------------------------------ C ABI: batches
 
 #[unsafe(no_mangle)]
+#[cfg(feature = "experimental-worldgen")]
 pub extern "C" fn cs_wg_improved_batch(
     bank: u64,
     id: u32,
@@ -313,6 +318,7 @@ pub extern "C" fn cs_wg_improved_batch(
     crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_improved_batch_inner(bank, id, x, y, z, y_scale, y_fudge, out, n))
 }
 
+#[cfg(feature = "experimental-worldgen")]
 fn cs_wg_improved_batch_inner(
     bank: u64,
     id: u32,
@@ -368,6 +374,7 @@ fn cs_wg_improved_batch_inner(
 }
 
 #[unsafe(no_mangle)]
+#[cfg(feature = "experimental-worldgen")]
 pub extern "C" fn cs_wg_perlin_batch(
     bank: u64,
     id: u32,
@@ -380,6 +387,7 @@ pub extern "C" fn cs_wg_perlin_batch(
     crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_perlin_batch_inner(bank, id, x, y, z, out, n))
 }
 
+#[cfg(feature = "experimental-worldgen")]
 fn cs_wg_perlin_batch_inner(
     bank: u64,
     id: u32,
@@ -429,6 +437,7 @@ fn cs_wg_perlin_batch_inner(
 }
 
 #[unsafe(no_mangle)]
+#[cfg(feature = "experimental-worldgen")]
 pub extern "C" fn cs_wg_normal_batch(
     bank: u64,
     id: u32,
@@ -441,6 +450,7 @@ pub extern "C" fn cs_wg_normal_batch(
     crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_normal_batch_inner(bank, id, x, y, z, out, n))
 }
 
+#[cfg(feature = "experimental-worldgen")]
 fn cs_wg_normal_batch_inner(
     bank: u64,
     id: u32,
@@ -490,6 +500,7 @@ fn cs_wg_normal_batch_inner(
 }
 
 #[unsafe(no_mangle)]
+#[cfg(feature = "experimental-worldgen")]
 pub extern "C" fn cs_wg_blended_batch(
     bank: u64,
     id: u32,
@@ -502,6 +513,7 @@ pub extern "C" fn cs_wg_blended_batch(
     crate::ffi_guard(CS_ERR_INTERNAL, || cs_wg_blended_batch_inner(bank, id, block_x, block_y, block_z, out, n))
 }
 
+#[cfg(feature = "experimental-worldgen")]
 fn cs_wg_blended_batch_inner(
     bank: u64,
     id: u32,

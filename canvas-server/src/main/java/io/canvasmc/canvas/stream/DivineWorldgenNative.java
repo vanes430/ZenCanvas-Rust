@@ -14,6 +14,7 @@ import java.util.Objects;
  * in {@code libcanvas_stream.so}.
  */
 public final class DivineWorldgenNative {
+    public static final int NOISE_ABI_VERSION = 2;
 
     private static final Linker LINKER = Linker.nativeLinker();
     private static final MethodHandle BIOME_ACCESS_SAMPLE;
@@ -32,6 +33,15 @@ public final class DivineWorldgenNative {
             NativeStreamLibrary.Loaded loaded = NativeStreamLibrary.get();
             if (loaded.isLoaded()) {
                 SymbolLookup lookup = loaded.lookup();
+                // Require noise ABI v2 (aquifer gained packed_pos_len in v2); reject old
+                // -Dcanvas.stream.library overrides explicitly instead of crashing later.
+                int abiVersion = (int) LINKER.downcallHandle(
+                    NativeStreamLibrary.find(lookup, "cs_noise_abi_version"),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT)
+                ).invokeExact();
+                if (abiVersion != NOISE_ABI_VERSION) {
+                    throw new IllegalStateException("noise ABI mismatch: library=" + abiVersion + ", expected=" + NOISE_ABI_VERSION);
+                }
                 sample = LINKER.downcallHandle(
                     NativeStreamLibrary.find(lookup, "cs_wg_biome_access_sample"),
                     FunctionDescriptor.of(

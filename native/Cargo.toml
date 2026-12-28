@@ -8,6 +8,13 @@ publish = false
 name = "canvas_stream"
 crate-type = ["cdylib"]
 
+[features]
+default = ["region", "noise"]
+region = []
+noise = []
+nbt = []
+experimental-worldgen = ["noise"]
+
 [dependencies]
 libc = "0.2"
 

@@ -187,7 +187,7 @@ public final class RegionStreamSmoke {
             RegionStreamNative.close(hCorruptRead2);
         }
 
-        // A bucket whose uncompressed size exceeds the 256 MiB read cap must be rejected at flush,
+        // A bucket whose uncompressed size exceeds the 64 MiB read cap must be rejected at flush,
         // not committed and then rejected on read after the swap journal is truncated. Note the
         // native layer auto-flushes once the .swp journal passes ~4 MiB during the writes below,
         // so early (still in-cap) bucket states may legitimately commit; the invariant checked
@@ -216,7 +216,7 @@ public final class RegionStreamSmoke {
                     flushRejected = true;
                 }
                 if (!flushRejected) {
-                    throw new AssertionError("flush accepted an oversized (>256 MiB) bucket");
+                    throw new AssertionError("flush accepted an oversized (>64 MiB) bucket");
                 }
                 if (Files.size(oversizePath) != masterBefore) {
                     throw new AssertionError("failed flush grew master from " + masterBefore
