@@ -200,6 +200,7 @@ public final class RegionStreamSmoke {
         byte[] fourMiB = new byte[4 * 1024 * 1024];
         byte[] oversizeRecord = wrapRecord(fourMiB, 2);
         long hOversize = RegionStreamNative.open(oversizePath, dir, false, 2);
+        long masterBefore = -1L;
         boolean flushRejected = false;
         try {
             RegionStreamNative.write(hOversize, 0, 0, wrapRecord(validPayload, 2)); // dirty bucket 0
@@ -207,7 +208,7 @@ public final class RegionStreamSmoke {
                 // index 64..127 -> bucket 1 (z=2..3), so it sorts after the valid dirty bucket 0
                 RegionStreamNative.write(hOversize, idx & 31, 2 + (idx >> 5), oversizeRecord);
             }
-            long masterBefore = Files.size(oversizePath);
+            masterBefore = Files.size(oversizePath);
             for (int attempt = 0; attempt < 2; attempt++) {
                 try {
                     RegionStreamNative.flush(hOversize);
@@ -233,10 +234,11 @@ public final class RegionStreamSmoke {
             }
             // Master may be >512 bytes here because auto-flush committed in-cap bucket states
             // during the writes; the failed close must not have grown it past the size captured
-            // after the writes (masterBefore covers the two explicit attempts, and close retries
-            // the same rejected flush).
-            if (Files.exists(oversizePath) && Files.size(oversizePath) < 512L) {
-                throw new AssertionError("oversized master shrank unexpectedly: " + Files.size(oversizePath));
+            // after the writes (masterBefore covers the two explicit attempts and close's retry
+            // of the same rejected flush).
+            if (masterBefore >= 0L && Files.exists(oversizePath) && Files.size(oversizePath) != masterBefore) {
+                throw new AssertionError("failed close changed oversized master size from " + masterBefore
+                    + " to " + Files.size(oversizePath) + " bytes");
             }
             Files.deleteIfExists(oversizePath);
             Files.deleteIfExists(oversizeSwap);

@@ -43,10 +43,35 @@ public final class NativeStreamLibrary {
         }
         logger.info("  Region Storage : {} (JVM format-blind; Rust owns .b_linear + .swp + Zstd; ignored server.properties={})",
             RegionStreamNative.status(), requestedCompression);
+        logger.info("  Region Tuning  : {}", regionTuningSummary());
         logger.info("  Noise / Slice  : {} (verify={})", NoiseNative.statusDescription(), NoiseNative.VERIFY);
         logger.info("  CNBT Codec     : {}", NbtStreamNative.status());
         logger.info("  Divine Worldgen: {}", DivineWorldgenNative.isAvailable() ? "enabled (abi loaded)" : "unavailable");
         logger.info("===============================================================");
+    }
+
+    /**
+     * Active region tuning as seen by this process (same env vars/defaults/clamps the native
+     * library applies for Zstd level/window, bucket cache cap, and journal auto-flush).
+     */
+    static String regionTuningSummary() {
+        return "zstdLevel=" + clampedEnv("CANVAS_REGION_ZSTD_LEVEL", 1, -5, 9)
+            + " zstdWindowLog=" + clampedEnv("CANVAS_REGION_ZSTD_WINDOW_LOG", 18, 15, 20)
+            + " cacheBytes=" + clampedEnv("CANVAS_REGION_CACHE_BYTES", 2_097_152, 0, 16_777_216)
+            + " swpFlushBytes=" + clampedEnv("CANVAS_REGION_SWP_FLUSH_BYTES", 4_194_304, 0, 268_435_456);
+    }
+
+    private static long clampedEnv(final String name, final long fallback, final long min, final long max) {
+        long value = fallback;
+        String raw = System.getenv(name);
+        if (raw != null) {
+            try {
+                value = Long.parseLong(raw.trim());
+            } catch (NumberFormatException ignored) {
+                value = fallback;
+            }
+        }
+        return Math.max(min, Math.min(max, value));
     }
 
     static Loaded get() {

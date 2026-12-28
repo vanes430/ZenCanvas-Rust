@@ -268,7 +268,25 @@ pub(crate) fn flush_locked(r: &mut LinearRegion) -> i32 {
             r.slot_ver[idx] = 0;
         }
     }
-    if journal_ok { CS_OK } else { CS_ERR_IO }
+    if !journal_ok {
+        return CS_ERR_IO;
+    }
+    // Long-lived (24/7) regions otherwise accumulate dead space from repeated flushes
+    // until restart. Compact opportunistically when dead space exceeds ~100% + 4 MiB;
+    // the loose threshold keeps this rare. The flush itself is already durable at this
+    // point, so a compaction/reopen failure only affects this handle, not committed data.
+    let mut live: u64 = LINEAR_HEADER_BYTES;
+    for &cl in &r.comp_lens {
+        live += cl as u64;
+    }
+    if r.file.is_some() && r.file_size > live * 2 + 4_194_304 {
+        let _ = compact_locked(r);
+        match open_region_file(&r.path, r.sync) {
+            Some(file) => r.file = Some(file),
+            None => return CS_ERR_IO,
+        }
+    }
+    CS_OK
 }
 
 pub(crate) fn compact_locked(r: &mut LinearRegion) -> bool {

@@ -109,13 +109,15 @@ jobs:
           javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/RegionStreamSmoke.java
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" RegionStreamSmoke
-          javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/NoiseParitySmoke.java native/smoke/NbtStreamSmoke.java native/smoke/DivineWorldgenSmoke.java
+          javac --release 25 -d /tmp/cs-smoke -cp canvas-server/build/classes/java/main native/smoke/NoiseParitySmoke.java native/smoke/NbtStreamSmoke.java native/smoke/DivineWorldgenSmoke.java native/smoke/ConcurrentStreamSmoke.java
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" NoiseParitySmoke
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" NbtStreamSmoke
           java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
             -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" DivineWorldgenSmoke
+          java --enable-native-access=ALL-UNNAMED -Dcanvas.stream.library="$NATIVE_LIB" \
+            -cp "canvas-server/build/classes/java/main:canvas-server/build/resources/main:/tmp/cs-smoke" ConcurrentStreamSmoke
 
       - name: Publish numbered release
         if: github.ref == 'refs/heads/master'

@@ -1,8 +1,8 @@
 # Rust Native Layer Audit (`libcanvas_stream`)
 
 > **Scope**: `native/` (`canvas_stream` crate, Rust edition 2024), Java 25 Panama FFM bridges (`canvas-server/src/main/java/io/canvasmc/canvas/stream/`), dan build/CI pipeline (`native/build.sh`, `.github/workflows/build.yml`).
-> **Status Baseline**: `cargo test --offline` lulus (9/9), `cargo check --all-targets --offline` bersih tanpa warning.
-> **Status Perbaikan**: AUD-01 s/d AUD-10 di commit `85c15467`; AUD-11 s/d AUD-14 di commit `392c3637`; **AUD-15/AUD-16** (tuning Zstd/cache via env + pledged src size, safe header rollback, auto-flush `.swp`, fsync parent dir) dikerjakan di commit berikutnya — `cargo test` 13/13, `native/build.sh` release sukses, keempat smoke test Java lulus (termasuk preset env Zstd level 3/window 17/cache 1 MiB/auto-flush off dan nilai env ekstrem yang ter-clamp).
+> **Status Baseline**: `cargo test --offline` lulus (33/33), `cargo check --all-targets --offline` bersih tanpa warning.
+> **Status Perbaikan**: AUD-01 s/d AUD-10 di commit `85c15467`; AUD-11 s/d AUD-14 di commit `392c3637`; **AUD-15/AUD-16** (tuning Zstd/cache via env + pledged src size, safe header rollback, auto-flush `.swp`, fsync parent dir) dikerjakan di commit berikutnya — `cargo test` 13/13, `native/build.sh` release sukses, keempat smoke test Java lulus (termasuk preset env Zstd level 3/window 17/cache 1 MiB/auto-flush off dan nilai env ekstrem yang ter-clamp).; **AUD-17/AUD-18** di commit berikutnya (test dipindah ke `region/tests.rs`+`noise/tests.rs`+`nbt/tests.rs`+`ffi_tests.rs` — 33 test, compaction otomatis saat flush untuk region 24/7, tuning `CANVAS_REGION_*` tampil di startup log, smoke concurrent baru).
 
 > **Keputusan AUD-10 (dead code)**: permukaan `nbt`/`DivineWorldgenNative`/`CanvasStreamAbi` tetap dipertahankan di ABI (belum disambungkan ke runtime server, hanya startup log + smoke). Setelah AUD-01/AUD-04 diperbaiki, keduanya aman dipakai; penyambungan ke runtime atau pemangkasan dari binary rilis dievaluasi saat ada pemakai nyata.
 
@@ -226,6 +226,8 @@ Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`,
 | [AUD-14](#aud-14) | **Refactor** | `native/src/*` | Pecah file monolitik (`noise.rs` 2.292 LOC, `region.rs` 1.759 LOC, `nbt.rs` 670 LOC) ke struktur multi-file yang ringkas |
 | [AUD-15](#aud-15) | **Tuning / Perf** | `region/zstd.rs`, `region/mod.rs`, `region/flush.rs` | Tuning & konfigurasi Zstd (`level`, `windowLog`, `pledgedSrcSize`) + batas cache memori per region (`LINEAR_MAX_CACHE_BYTES`) agar ringan CPU & RAM tapi tetap kecil |
 | [AUD-16](#aud-16) | **Medium / Reliability & Perf** | `region/flush.rs`, `region/linear.rs`, `region/io.rs` | Hardening `flush_locked` (restore header lama sebelum `ftruncate` saat `fsync` gagal), auto-flush `.swp` threshold, `clear_clean_cache()` + `drop(comp)` untuk cegah RAM spike, dan `fsync` parent dir setelah `rename` |
+| [AUD-17](#aud-17) | **Testing / Coverage** | `native/src/*/tests.rs`, `native/smoke/` | Ekspansi & modularisasi test suite Rust (concurrency stress, crash recovery `.swp`, MUTF-8/NBT edge cases, noise tape opcodes, hostile FFI) + 1 opsional Java concurrent FFM smoke |
+| [AUD-18](#aud-18) | **Reliability / Ops** | `region/flush.rs`, `NativeStreamLibrary.java`, `RegionStreamSmoke.java` | Compaction otomatis di `flush_locked` untuk region 24/7 (spawn), tampilkan konfigurasi aktif `CANVAS_REGION_*` di startup log, dan perketat assertion `masterBefore` di `RegionStreamSmoke` |
 
 ### <a id="aud-11"></a>AUD-11 — ABI Type Mismatch `packed_pos_len` (`usize` vs `JAVA_INT`) (`Critical`)
 
@@ -334,6 +336,37 @@ Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`,
      - Panggil `drop(comp);` tepat setelah `zstd_decompress(...)` di `ensure_loaded_with`.
   4. **Durabilitas compaction**: Tambahkan helper `fsync_parent_dir(path: &str)` di `region/io.rs` dan panggil setelah `rename_path(&tmp_path, &r.path)` sukses di `compact_locked`.
 
+### <a id="aud-17"></a>AUD-17 — Ekspansi & Modularisasi Test Suite (`Testing / Coverage`)
+
+- **Lokasi**: `native/src/region/`, `native/src/noise/`, `native/src/nbt/`, `native/src/lib.rs`, `native/smoke/`
+- **Masalah**:
+  Test Rust saat ini masih menyatu di dalam `mod.rs` dengan skenario dasar (13 test), sedangkan beberapa jalur kritis pada server Folia/Canvas multi-thread dan kondisi crash belum ter-cover secara menyeluruh.
+- **Rencana Struktur & Skenario Test**:
+  Pindahkan dan perluas test ke file terpisah (`#[cfg(test)] mod tests;`) tanpa mengubah `crate-type = ["cdylib"]`:
+  ```text
+  native/src/
+  ├── region/tests.rs   # lifecycle, .swp partial-write crash recovery, tombstone, all_in_swap, compaction, auto-flush, multi-thread stress
+  ├── noise/tests.rs    # semua 15 opcode tape, RANGE_CHOICE & MUL(0.0) short-circuit, NaN/-0.0 parity, corrupt blobs, multi-thread slice_eval
+  ├── nbt/tests.rs      # MUTF-8 2/3-byte & penolakan 4-byte, depth tepat 512 vs 513, overflow TAG_INT/LONG_ARRAY, corrupt slab
+  └── ffi_tests.rs      # hostile FFI: null ptr, len=0/MAX, stale handle, double-close, isolasi trap antar panggilan
+  ```
+  - *(Opsional Java FFM)*: Tambah 1 smoke test `native/smoke/ConcurrentStreamSmoke.java` untuk menguji multi-thread FFM + `Cleaner` + `ThreadLocal` scratch dari sisi JVM.
+
+### <a id="aud-18"></a>AUD-18 — Compaction Region 24/7, Observability Startup, & Polish Smoke (`Reliability / Ops`)
+
+- **Lokasi**:
+  - `native/src/region/flush.rs` (`flush_locked`, `compact_locked`)
+  - `canvas-server/src/main/java/io/canvasmc/canvas/stream/NativeStreamLibrary.java` (`logStartupDiagnostics`)
+  - `native/smoke/RegionStreamSmoke.java:238`
+- **Masalah**:
+  1. **Dead space pada region hidup 24/7**: `compact_locked` saat ini hanya dipanggil di `close_linear`. Pada region yang tetap terbuka berminggu-minggu (misal spawn `r.0.0.b_linear`), auto-flush berulang akan terus menumbuhkan dead space di disk sampai server restart.
+  2. **Observability konfigurasi**: Startup log belum mencetak nilai aktif `CANVAS_REGION_ZSTD_LEVEL`, `CANVAS_REGION_ZSTD_WINDOW_LOG`, `CANVAS_REGION_CACHE_BYTES`, dan `CANVAS_REGION_SWP_FLUSH_BYTES`.
+  3. **Assertion `RegionStreamSmoke.java:238`**: Saat ini baru mengecek `Files.size(oversizePath) < 512L`, belum memastikan `== masterBefore` agar regresi pertumbuhan master file saat `close()` gagal tertangkap.
+- **Rencana Perbaikan**:
+  1. Di akhir `flush_locked` (setelah header durable dan `.swp` ter-truncate bersih), jika `r.file_size > live * 2 + 4_194_304` (dead space >100% + 4 MiB — ambang longgar agar jarang jalan), jalankan `compact_locked(r)` lalu reopen `r.file` (simpan flag `sync` di `LinearRegion` untuk reopen; jika reopen gagal, kembalikan `CS_ERR_IO` dengan aman).
+  2. Tampilkan nilai aktif konfigurasi `CANVAS_REGION_*` pada `NativeStreamLibrary.logStartupDiagnostics` (atau lewat helper/env summary) agar mudah diverifikasi saat boot.
+  3. Perketat assertion di `RegionStreamSmoke.java:238` menggunakan `masterBefore` yang di-scope ke luar blok `try`.
+
 ### Checklist Follow-up
 
 - [x] Fix `AUD-11`: Samakan tipe ABI `packed_pos_len` (`u32` di Rust atau `JAVA_LONG` di Java FFM).
@@ -342,4 +375,6 @@ Review terhadap diff commit `85c15467` menunjukkan `AUD-02`, `AUD-03`, `AUD-04`,
 - [x] Fix `AUD-14`: Pecah `region.rs`, `noise.rs`, dan `nbt.rs` ke struktur multi-file di atas + sentralisasi `CS_OK`/`CS_ERR_*` di `lib.rs`.
 - [x] Fix `AUD-15`: Turunkan default `LINEAR_MAX_CACHE_BYTES`, tambah `ZSTD_CCtx_setPledgedSrcSize`, dan ekspos env var `CANVAS_REGION_ZSTD_LEVEL`, `CANVAS_REGION_ZSTD_WINDOW_LOG`, `CANVAS_REGION_CACHE_BYTES` (dengan clamp aman + unit test).
 - [x] Fix `AUD-16`: Pulihkan header lama sebelum `ftruncate` saat rollback flush, tambah auto-flush `.swp` threshold (`CANVAS_REGION_SWP_FLUSH_BYTES`), panggil `clear_clean_cache()` di awal flush + `drop(comp)` setelah decompress, dan `fsync` parent dir setelah `rename` di `compact_locked` (+ unit test).
-- [x] Verifikasi ulang: `cargo test --offline`, `native/build.sh`, dan 4 smoke test Java.
+- [x] Fix `AUD-17`: Pindahkan & perluas test Rust ke `region/tests.rs`, `noise/tests.rs`, `nbt/tests.rs`, `ffi_tests.rs` (concurrency, crash recovery, MUTF-8/NBT, noise tape opcodes, hostile FFI) + opsional `ConcurrentStreamSmoke.java`.
+- [x] Fix `AUD-18`: Compaction otomatis di `flush_locked` untuk region 24/7 (`> live * 2 + 4 MiB`), tampilkan konfigurasi aktif `CANVAS_REGION_*` di startup log, dan perketat assertion `masterBefore` di `RegionStreamSmoke.java`.
+- [x] Verifikasi ulang: `cargo test --offline`, `native/build.sh`, dan smoke test Java.

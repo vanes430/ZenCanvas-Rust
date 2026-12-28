@@ -7,6 +7,7 @@ use super::*;
 
 pub(crate) struct LinearRegion {
     pub(crate) file: Option<File>,
+    pub(crate) sync: bool,
     pub(crate) path: String,
     pub(crate) offsets: [u64; LINEAR_BUCKETS],
     pub(crate) comp_lens: [u32; LINEAR_BUCKETS],
@@ -295,6 +296,7 @@ pub(crate) fn open_linear_impl(
     let swap_file = open_region_file(&swap_path, sync)?;
     let mut state = LinearRegion {
         file: Some(file),
+        sync,
         path,
         offsets,
         comp_lens,

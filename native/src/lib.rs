@@ -10,6 +10,9 @@ mod region;
 mod noise;
 mod nbt;
 
+#[cfg(test)]
+mod ffi_tests;
+
 use std::cell::RefCell;
 use std::ffi::CString;
 
