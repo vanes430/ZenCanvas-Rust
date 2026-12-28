@@ -12,8 +12,12 @@
 //! Flush appends compressed bucket blobs at EOF, updates the header, fsyncs and truncates
 //! the journal. Close flushes, compacts significant dead space, and removes the journal.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -34,7 +38,7 @@ const LINEAR_BUCKETS: usize = 16;
 const LINEAR_SLOTS_PER_BUCKET: usize = 64;
 const LINEAR_SLOT_COUNT: usize = 1024;
 const LINEAR_MAX_RAW_BUCKET: u64 = 268_435_456;
-const LINEAR_MAX_CACHE_BYTES: usize = 16_777_216;
+const LINEAR_MAX_CACHE_BYTES: usize = 4_194_304;
 const LINEAR_SWAP_MAGIC: u32 = 0x3150_5753;
 const LINEAR_SWAP_HDR: u64 = 16;
 
@@ -75,203 +79,88 @@ fn put_le64(buf: &mut [u8], at: usize, v: u64) {
     buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn is_eintr() -> bool {
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-}
+/* ----------------------------- std::fs file helpers ----------------------------- */
 
-unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
-
-/* ----------------------------- libc file helpers ----------------------------- */
-
-fn open_retry(path: &str, flags: c_int, mode: c_uint) -> i32 {
-    let cpath = match CString::new(path) {
-        Ok(c) => c,
-        Err(_) => return -1,
-    };
-    let flags = flags | libc::O_CLOEXEC;
-    loop {
-        let fd = unsafe { libc::open(cpath.as_ptr(), flags, mode) };
-        if fd >= 0 {
-            return fd;
-        }
-        if is_eintr() {
-            continue;
-        }
-        return -1;
-    }
-}
-
-fn open_region_fd(path: &str, sync: bool) -> i32 {
-    let mut flags = libc::O_RDWR | libc::O_CREAT;
+fn open_region_file(path: &str, sync: bool) -> Option<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
     if sync {
-        flags |= O_DSYNC_VALUE;
+        opts.custom_flags(O_DSYNC_VALUE);
     }
-    open_retry(path, flags, 0o666)
-}
-
-fn close_fd(fd: i32) -> bool {
     loop {
-        let rc = unsafe { libc::close(fd) };
-        if rc == 0 {
-            return true;
+        match opts.open(path) {
+            Ok(f) => return Some(f),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
-        if is_eintr() {
-            continue;
-        }
-        return false;
     }
 }
 
-fn fsync_fd(fd: i32) -> bool {
+fn fsync_file(file: &File) -> bool {
     loop {
-        let rc = unsafe { libc::fsync(fd) };
-        if rc == 0 {
-            return true;
+        match file.sync_all() {
+            Ok(()) => return true,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         }
-        if is_eintr() {
-            continue;
-        }
-        return false;
     }
 }
 
-fn ftruncate_fd(fd: i32, length: u64) -> bool {
+fn ftruncate_file(file: &File, length: u64) -> bool {
     loop {
-        let rc = unsafe { libc::ftruncate(fd, length as libc::off_t) };
-        if rc == 0 {
-            return true;
+        match file.set_len(length) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         }
-        if is_eintr() {
-            continue;
-        }
-        return false;
     }
 }
 
-fn fstat_size(fd: i32) -> Option<u64> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstat(fd, &mut st) };
-    if rc != 0 {
-        return None;
-    }
-    if st.st_size < 0 {
-        return None;
-    }
-    Some(st.st_size as u64)
+fn file_size(file: &File) -> Option<u64> {
+    file.metadata().ok().map(|m| m.len())
 }
 
 fn regular_file_size(path: &str) -> Option<u64> {
-    let cpath = CString::new(path).ok()?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st) };
-    if rc != 0 {
-        return None;
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return None;
-    }
-    if st.st_size < 0 {
-        return None;
-    }
-    Some(st.st_size as u64)
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
 }
 
 fn unlink_quiet(path: &str) {
-    if let Ok(cpath) = CString::new(path) {
-        unsafe {
-            libc::unlink(cpath.as_ptr());
-        }
-    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn rename_path(from: &str, to: &str) -> bool {
-    let (Ok(cfrom), Ok(cto)) = (CString::new(from), CString::new(to)) else {
-        return false;
-    };
-    unsafe { libc::rename(cfrom.as_ptr(), cto.as_ptr()) == 0 }
+    std::fs::rename(from, to).is_ok()
 }
 
-fn pread_slice(fd: i32, buf: &mut [u8], off: u64) -> Result<u64, ()> {
+fn pread_slice(file: &File, buf: &mut [u8], off: u64) -> Result<u64, ()> {
     let total = buf.len();
     let mut done: usize = 0;
     while done < total {
-        let n = unsafe {
-            libc::pread(
-                fd,
-                buf[done..].as_mut_ptr() as *mut c_void,
-                (total - done) as libc::size_t,
-                (off + done as u64) as libc::off_t,
-            )
-        };
-        if n < 0 {
-            if is_eintr() {
-                continue;
-            }
-            return Err(());
+        match file.read_at(&mut buf[done..], off + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
         }
-        if n == 0 {
-            break;
-        }
-        done += n as usize;
     }
     Ok(done as u64)
 }
 
-fn pwrite_slice(fd: i32, buf: &[u8], off: u64) -> Result<(), ()> {
+fn pwrite_slice(file: &File, buf: &[u8], off: u64) -> Result<(), ()> {
     let total = buf.len();
     let mut done: usize = 0;
     while done < total {
-        let n = unsafe {
-            libc::pwrite(
-                fd,
-                buf[done..].as_ptr() as *const c_void,
-                (total - done) as libc::size_t,
-                (off + done as u64) as libc::off_t,
-            )
-        };
-        if n < 0 {
-            if is_eintr() {
-                continue;
-            }
-            return Err(());
+        match file.write_at(&buf[done..], off + done as u64) {
+            Ok(0) => return Err(()),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
         }
-        if n == 0 {
-            return Err(());
-        }
-        done += n as usize;
     }
     Ok(())
-}
-
-fn pread_raw_full(fd: i32, dst: *mut u8, len: u64, off: u64) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let mut done: u64 = 0;
-    while done < len {
-        let n = unsafe {
-            libc::pread(
-                fd,
-                dst.add(done as usize) as *mut c_void,
-                (len - done) as libc::size_t,
-                (off + done) as libc::off_t,
-            )
-        };
-        if n < 0 {
-            if is_eintr() {
-                continue;
-            }
-            return false;
-        }
-        if n == 0 {
-            return false;
-        }
-        done += n as u64;
-    }
-    true
 }
 
 /* ----------------------------------- Zstd ----------------------------------- */
@@ -323,10 +212,13 @@ fn get_zstd() -> Option<&'static Zstd> {
 }
 
 fn load_zstd() -> Option<Zstd> {
+    // SAFETY: Dynamically loads system `libzstd` and resolves documented C ABI symbols
+    // matching the exact function signatures above. The handle is kept alive for the
+    // lifetime of the process via `OnceLock`.
     unsafe {
         let mut handle: *mut c_void = std::ptr::null_mut();
         for name in [c"libzstd.so.1", c"libzstd.so"] {
-            handle = dlopen(name.as_ptr(), 1);
+            handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY);
             if !handle.is_null() {
                 break;
             }
@@ -336,7 +228,7 @@ fn load_zstd() -> Option<Zstd> {
         }
         macro_rules! load_sym {
             ($name:literal, $ty:ty) => {{
-                let p = dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
+                let p = libc::dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
                 if p.is_null() {
                     return None;
                 }
@@ -367,14 +259,21 @@ struct Encoder {
 
 impl Encoder {
     fn new(z: &'static Zstd) -> Option<Self> {
+        // SAFETY: `z` holds valid resolved `libzstd` function pointers.
         let cctx = unsafe { (z.create_cctx)() };
         if cctx.is_null() {
             return None;
         }
-        // ZSTD_c_compressionLevel=100, ZSTD_c_windowLog=101, ZSTD_c_checksumFlag=201.
-        for (param, value) in [(100, 3), (101, 18), (201, 1)] {
-            let rc = unsafe { (z.cctx_set_parameter)(cctx, param, value) };
-            if unsafe { (z.is_error)(rc) } != 0 {
+        // ZSTD_c_compressionLevel=100 (level 1 for fast live chunk saves),
+        // ZSTD_c_windowLog=101 (18), ZSTD_c_checksumFlag=201 (enabled).
+        for (param, value) in [(100, 1), (101, 18), (201, 1)] {
+            // SAFETY: `cctx` is a valid non-null `ZSTD_CCtx*` owned by this constructor.
+            let is_err = unsafe {
+                let rc = (z.cctx_set_parameter)(cctx, param, value);
+                (z.is_error)(rc) != 0
+            };
+            if is_err {
+                // SAFETY: Free `cctx` on setup failure before returning `None`.
                 unsafe {
                     (z.free_cctx)(cctx);
                 }
@@ -390,12 +289,18 @@ impl Encoder {
 
     fn reset(&mut self) -> bool {
         // ZSTD_reset_session_only = 1; keeps compression parameters.
-        let rc = unsafe { (self.z.cctx_reset)(self.cctx, 1) };
-        let err = unsafe { (self.z.is_error)(rc) };
-        err == 0
+        // SAFETY: `self.cctx` is a valid `ZSTD_CCtx*` exclusively owned by `&mut self`.
+        unsafe {
+            let rc = (self.z.cctx_reset)(self.cctx, 1);
+            (self.z.is_error)(rc) == 0
+        }
     }
 
-    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
+    fn feed_into(
+        &mut self,
+        input: &[u8],
+        mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
         if input.is_empty() {
             return true;
         }
@@ -412,14 +317,17 @@ impl Encoder {
                 pos: 0,
             };
             // ZSTD_e_continue = 0.
-            let ret = unsafe {
-                (self.z.compress_stream2)(self.cctx, &mut outb, &mut inb, 0)
+            // SAFETY: `self.cctx`, `inb` (pointing to `input`), and `outb` (pointing to
+            // `self.chunk`) are all valid for the duration of the call.
+            let is_err = unsafe {
+                let ret = (self.z.compress_stream2)(self.cctx, &mut outb, &mut inb, 0);
+                (self.z.is_error)(ret) != 0
             };
-            if unsafe { (self.z.is_error)(ret) } != 0 {
+            if is_err {
                 return false;
             }
-            if outb.pos > 0 {
-                out.extend_from_slice(&self.chunk[..outb.pos]);
+            if outb.pos > 0 && !emit(&self.chunk[..outb.pos]) {
+                return false;
             }
             if inb.pos >= inb.size && outb.pos < outb.size {
                 return true;
@@ -430,7 +338,7 @@ impl Encoder {
         }
     }
 
-    fn finish(&mut self, out: &mut Vec<u8>) -> bool {
+    fn finish_into(&mut self, mut emit: impl FnMut(&[u8]) -> bool) -> bool {
         let mut inb = ZstdInBuffer {
             src: std::ptr::null(),
             size: 0,
@@ -443,14 +351,16 @@ impl Encoder {
                 pos: 0,
             };
             // ZSTD_e_end = 2.
-            let ret = unsafe {
-                (self.z.compress_stream2)(self.cctx, &mut outb, &mut inb, 2)
+            // SAFETY: `self.cctx` and `outb` (pointing to `self.chunk`) are valid; `inb` is empty.
+            let (ret, is_err) = unsafe {
+                let ret = (self.z.compress_stream2)(self.cctx, &mut outb, &mut inb, 2);
+                (ret, (self.z.is_error)(ret) != 0)
             };
-            if unsafe { (self.z.is_error)(ret) } != 0 {
+            if is_err {
                 return false;
             }
-            if outb.pos > 0 {
-                out.extend_from_slice(&self.chunk[..outb.pos]);
+            if outb.pos > 0 && !emit(&self.chunk[..outb.pos]) {
+                return false;
             }
             if ret == 0 {
                 return true;
@@ -465,6 +375,7 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         if !self.cctx.is_null() {
+            // SAFETY: `self.cctx` was created by `ZSTD_createCCtx` and is freed once on drop.
             unsafe {
                 (self.z.free_cctx)(self.cctx);
             }
@@ -479,12 +390,18 @@ struct DStream {
 
 impl DStream {
     fn new(z: &'static Zstd) -> Option<Self> {
+        // SAFETY: `z` holds valid resolved `libzstd` function pointers.
         let ptr = unsafe { (z.create_dstream)() };
         if ptr.is_null() {
             return None;
         }
-        let rc = unsafe { (z.init_dstream)(ptr) };
-        if unsafe { (z.is_error)(rc) } != 0 {
+        // SAFETY: `ptr` is a valid non-null `ZSTD_DStream*` owned by this constructor.
+        let is_err = unsafe {
+            let rc = (z.init_dstream)(ptr);
+            (z.is_error)(rc) != 0
+        };
+        if is_err {
+            // SAFETY: Free `ptr` on init failure before returning `None`.
             unsafe {
                 (z.free_dstream)(ptr);
             }
@@ -492,16 +409,40 @@ impl DStream {
         }
         Some(Self { z, ptr })
     }
+
+    fn reset(&mut self) -> bool {
+        // SAFETY: `self.ptr` is a valid `ZSTD_DStream*` exclusively owned by `&mut self`.
+        unsafe {
+            let rc = (self.z.init_dstream)(self.ptr);
+            (self.z.is_error)(rc) == 0
+        }
+    }
 }
 
 impl Drop for DStream {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was created by `ZSTD_createDStream` and is freed once on drop.
             unsafe {
                 (self.z.free_dstream)(self.ptr);
             }
         }
     }
+}
+
+thread_local! {
+    static TLS_ENCODER: RefCell<Option<Encoder>> = const { RefCell::new(None) };
+    static TLS_DSTREAM: RefCell<Option<DStream>> = const { RefCell::new(None) };
+}
+
+fn with_tls_encoder<R>(z: &'static Zstd, f: impl FnOnce(&mut Encoder) -> R) -> Option<R> {
+    TLS_ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Encoder::new(z);
+        }
+        slot.as_mut().map(f)
+    })
 }
 
 fn zstd_decompress(z: &'static Zstd, compressed: &[u8], raw_len: usize) -> Option<Vec<u8>> {
@@ -514,48 +455,61 @@ fn zstd_decompress(z: &'static Zstd, compressed: &[u8], raw_len: usize) -> Optio
     }
     output.resize(raw_len, 0);
 
-    let stream = DStream::new(z)?;
-    let mut inb = ZstdInBuffer {
-        src: compressed.as_ptr() as *const c_void,
-        size: compressed.len(),
-        pos: 0,
-    };
-    let mut outb = ZstdOutBuffer {
-        dst: output.as_mut_ptr() as *mut c_void,
-        size: raw_len,
-        pos: 0,
-    };
-    loop {
-        let prev_in = inb.pos;
-        let prev_out = outb.pos;
-        let ret = unsafe { (z.decompress_stream)(stream.ptr, &mut outb, &mut inb) };
-        if unsafe { (z.is_error)(ret) } != 0 {
+    TLS_DSTREAM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = DStream::new(z);
+        }
+        let stream = slot.as_mut()?;
+        if !stream.reset() {
             return None;
         }
-        if ret == 0 {
-            if inb.pos != inb.size || outb.pos != raw_len {
+        let mut inb = ZstdInBuffer {
+            src: compressed.as_ptr() as *const c_void,
+            size: compressed.len(),
+            pos: 0,
+        };
+        let mut outb = ZstdOutBuffer {
+            dst: output.as_mut_ptr() as *mut c_void,
+            size: raw_len,
+            pos: 0,
+        };
+        loop {
+            let prev_in = inb.pos;
+            let prev_out = outb.pos;
+            // SAFETY: `stream.ptr`, `inb` (`compressed`), and `outb` (`output`) are valid.
+            let (ret, is_err) = unsafe {
+                let ret = (z.decompress_stream)(stream.ptr, &mut outb, &mut inb);
+                (ret, (z.is_error)(ret) != 0)
+            };
+            if is_err {
                 return None;
             }
-            return Some(output);
+            if ret == 0 {
+                if inb.pos != inb.size || outb.pos != raw_len {
+                    return None;
+                }
+                return Some(output);
+            }
+            if inb.pos == inb.size {
+                // Frame incomplete with no more input.
+                return None;
+            }
+            if outb.pos == outb.size {
+                // Output filled before frame end.
+                return None;
+            }
+            if inb.pos == prev_in && outb.pos == prev_out {
+                return None;
+            }
         }
-        if inb.pos == inb.size {
-            // Frame incomplete with no more input.
-            return None;
-        }
-        if outb.pos == outb.size {
-            // Output filled before frame end.
-            return None;
-        }
-        if inb.pos == prev_in && outb.pos == prev_out {
-            return None;
-        }
-    }
+    })
 }
 
 /* --------------------------------- Region ---------------------------------- */
 
 struct LinearRegion {
-    fd: i32,
+    file: Option<File>,
     _sync: bool,
     _version_id: i32,
     path: String,
@@ -569,28 +523,34 @@ struct LinearRegion {
     slot_ver: [u8; LINEAR_SLOT_COUNT],
     slot_off: [u64; LINEAR_SLOT_COUNT],
     in_swap: [u8; LINEAR_SLOT_COUNT],
-    data: Vec<u8>,
+    bucket_data: [Vec<u8>; LINEAR_BUCKETS],
     file_size: u64,
-    swap_fd: i32,
+    swap_file: Option<File>,
     swap_path: String,
     swap_size: u64,
     closed: bool,
 }
 
 impl LinearRegion {
-    fn clear_clean_cache(&mut self) {
-        for cb in 0..LINEAR_BUCKETS {
-            self.loaded[cb] = 0;
-            for s in 0..LINEAR_SLOTS_PER_BUCKET {
-                let idx = cb * LINEAR_SLOTS_PER_BUCKET + s;
-                if self.in_swap[idx] == 0 {
-                    self.slot_off[idx] = 0;
-                    self.slot_len[idx] = 0;
-                    self.slot_ver[idx] = 0;
-                }
+    fn unload_bucket(&mut self, bi: usize) {
+        self.loaded[bi] = 0;
+        self.bucket_data[bi] = Vec::new();
+        for s in 0..LINEAR_SLOTS_PER_BUCKET {
+            let idx = bi * LINEAR_SLOTS_PER_BUCKET + s;
+            if self.in_swap[idx] == 0 {
+                self.slot_off[idx] = 0;
+                self.slot_len[idx] = 0;
+                self.slot_ver[idx] = 0;
             }
         }
-        self.data = Vec::new();
+    }
+
+    fn clear_clean_cache(&mut self) {
+        for cb in 0..LINEAR_BUCKETS {
+            if self.dirty[cb] == 0 {
+                self.unload_bucket(cb);
+            }
+        }
     }
 
     fn bucket_raw_len(&self, bucket: usize) -> u64 {
@@ -620,21 +580,21 @@ impl LinearRegion {
             }
         }
         if all_in_swap {
+            self.bucket_data[bi] = Vec::new();
             self.loaded[bi] = 1;
             return CS_OK;
         }
 
-        if self.data.len() > LINEAR_MAX_CACHE_BYTES {
-            let any_dirty = self.dirty.iter().any(|&d| d != 0);
-            if !any_dirty {
-                self.clear_clean_cache();
-            }
+        let cached_bytes: usize = self.bucket_data.iter().map(Vec::len).sum();
+        if cached_bytes > LINEAR_MAX_CACHE_BYTES {
+            self.clear_clean_cache();
         }
 
         let comp_len = self.comp_lens[bi] as u64;
         let raw_len = self.raw_lens[bi] as u64;
         let off = self.offsets[bi];
         if comp_len == 0 && raw_len == 0 {
+            self.bucket_data[bi] = Vec::new();
             self.loaded[bi] = 1;
             return CS_OK;
         }
@@ -653,7 +613,10 @@ impl LinearRegion {
             return CS_ERR_CORRUPT;
         }
         comp.resize(comp_len as usize, 0);
-        let got = match pread_slice(self.fd, &mut comp, off) {
+        let Some(file) = self.file.as_ref() else {
+            return CS_ERR_IO;
+        };
+        let got = match pread_slice(file, &mut comp, off) {
             Ok(g) => g,
             Err(_) => return CS_ERR_IO,
         };
@@ -696,16 +659,6 @@ impl LinearRegion {
             return CS_ERR_CORRUPT;
         }
 
-        let mut add_bytes: usize = 0;
-        for rs in 0..LINEAR_SLOTS_PER_BUCKET {
-            if self.in_swap[bi * LINEAR_SLOTS_PER_BUCKET + rs] == 0 {
-                add_bytes += slens[rs] as usize;
-            }
-        }
-        if add_bytes > 0 && self.data.try_reserve(add_bytes).is_err() {
-            return CS_ERR_CORRUPT;
-        }
-
         for slot in 0..LINEAR_SLOTS_PER_BUCKET {
             let ln = slens[slot];
             let idx = bi * LINEAR_SLOTS_PER_BUCKET + slot;
@@ -714,29 +667,32 @@ impl LinearRegion {
                 self.slot_ver[idx] = 0;
                 self.slot_off[idx] = 0;
                 if ln != 0 {
-                    let ln_usize = ln as usize;
-                    let pool_off = self.data.len() as u64;
                     let src_off = soffs[slot];
-                    let Some(src_end) = src_off.checked_add(ln_usize) else {
+                    let Some(src_end) = src_off.checked_add(ln as usize) else {
                         return CS_ERR_CORRUPT;
                     };
                     if src_end > raw.len() {
                         return CS_ERR_CORRUPT;
                     }
-                    self.data.extend_from_slice(&raw[src_off..src_end]);
-                    self.slot_off[idx] = pool_off;
+                    // Keep the decompressed bucket in place and point slots into it,
+                    // avoiding a second full copy of the bucket payloads.
+                    self.slot_off[idx] = src_off as u64;
                     self.slot_len[idx] = ln;
                     self.slot_ver[idx] = svers[slot];
                 }
             }
         }
+        self.bucket_data[bi] = raw;
         self.loaded[bi] = 1;
         CS_OK
     }
 }
 
 fn replay_swap(r: &mut LinearRegion) -> bool {
-    let Some(size) = fstat_size(r.swap_fd) else {
+    let Some(swap_file) = r.swap_file.as_ref() else {
+        return false;
+    };
+    let Some(size) = file_size(swap_file) else {
         return false;
     };
     if size == 0 {
@@ -746,7 +702,7 @@ fn replay_swap(r: &mut LinearRegion) -> bool {
     let mut pos: u64 = 0;
     while pos + LINEAR_SWAP_HDR <= size {
         let mut hdr = [0u8; LINEAR_SWAP_HDR as usize];
-        let got = match pread_slice(r.swap_fd, &mut hdr, pos) {
+        let got = match pread_slice(swap_file, &mut hdr, pos) {
             Ok(g) => g,
             Err(_) => return false,
         };
@@ -797,44 +753,31 @@ fn open_linear_impl(
     sync: bool,
     version_id: i32,
 ) -> Option<LinearRegion> {
-    let fd = open_region_fd(&path, sync);
-    if fd < 0 {
-        return None;
-    }
-    let Some(current_size) = fstat_size(fd) else {
-        let _ = close_fd(fd);
-        return None;
-    };
+    let file = open_region_file(&path, sync)?;
+    let current_size = file_size(&file)?;
     let mut offsets = [0u64; LINEAR_BUCKETS];
     let mut comp_lens = [0u32; LINEAR_BUCKETS];
     let mut raw_lens = [0u32; LINEAR_BUCKETS];
-    let mut file_size = current_size;
+    let mut total_size = current_size;
 
     if current_size == 0 {
         let mut hdr = [0u8; 512];
         put_le32(&mut hdr, 0, LINEAR_MAGIC);
         put_le32(&mut hdr, 4, LINEAR_VERSION);
-        if pwrite_slice(fd, &hdr, 0).is_err() {
-            let _ = close_fd(fd);
+        if pwrite_slice(&file, &hdr, 0).is_err() {
             return None;
         }
-        file_size = LINEAR_HEADER_BYTES;
+        total_size = LINEAR_HEADER_BYTES;
     } else {
         if current_size < LINEAR_HEADER_BYTES {
-            let _ = close_fd(fd);
             return None;
         }
         let mut hdr = [0u8; 512];
-        let got = match pread_slice(fd, &mut hdr, 0) {
-            Ok(g) => g,
-            Err(_) => 0,
-        };
+        let got = pread_slice(&file, &mut hdr, 0).unwrap_or(0);
         if got != LINEAR_HEADER_BYTES {
-            let _ = close_fd(fd);
             return None;
         }
         if le32(&hdr, 0) != LINEAR_MAGIC || le32(&hdr, 4) != LINEAR_VERSION {
-            let _ = close_fd(fd);
             return None;
         }
         for b in 0..LINEAR_BUCKETS {
@@ -846,13 +789,9 @@ fn open_linear_impl(
     }
 
     let swap_path = format!("{}.swp", path);
-    let swap_fd = open_region_fd(&swap_path, false);
-    if swap_fd < 0 {
-        let _ = close_fd(fd);
-        return None;
-    }
+    let swap_file = open_region_file(&swap_path, sync)?;
     let mut state = LinearRegion {
-        fd,
+        file: Some(file),
         _sync: sync,
         _version_id: version_id,
         path,
@@ -866,29 +805,49 @@ fn open_linear_impl(
         slot_ver: [0u8; LINEAR_SLOT_COUNT],
         slot_off: [0u64; LINEAR_SLOT_COUNT],
         in_swap: [0u8; LINEAR_SLOT_COUNT],
-        data: Vec::new(),
-        file_size,
-        swap_fd,
+        bucket_data: std::array::from_fn(|_| Vec::new()),
+        file_size: total_size,
+        swap_file: Some(swap_file),
         swap_path,
         swap_size: 0,
         closed: false,
     };
     if !replay_swap(&mut state) {
-        let _ = close_fd(state.swap_fd);
-        let _ = close_fd(state.fd);
         return None;
     }
     Some(state)
 }
 
+struct MasterSink<'a> {
+    file: &'a File,
+    start: u64,
+    pos: u64,
+}
+
+impl MasterSink<'_> {
+    fn write(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        if pwrite_slice(self.file, chunk, self.pos).is_err() {
+            return false;
+        }
+        self.pos += chunk.len() as u64;
+        true
+    }
+
+    fn len(&self) -> u64 {
+        self.pos - self.start
+    }
+}
+
 fn encode_bucket(
     r: &mut LinearRegion,
     enc: &mut Encoder,
-    comp_buf: &mut Vec<u8>,
-    read_buf: &mut Vec<u8>,
+    read_buf: &mut [u8],
     bucket: usize,
+    sink: &mut MasterSink<'_>,
 ) -> i32 {
-    comp_buf.clear();
     if !enc.reset() {
         return CS_ERR_IO;
     }
@@ -901,7 +860,7 @@ fn encode_bucket(
         if ln != 0 {
             hdr[4] = r.slot_ver[idx];
         }
-        if !enc.feed(&hdr, comp_buf) {
+        if !enc.feed_into(&hdr, |chunk| sink.write(chunk)) {
             return CS_ERR_IO;
         }
         raw_len += 8;
@@ -910,36 +869,43 @@ fn encode_bucket(
             raw_len += ln64;
             let off = r.slot_off[idx];
             if r.in_swap[idx] != 0 {
-                read_buf.clear();
-                read_buf.resize(ln64 as usize, 0);
-                let got = match pread_slice(r.swap_fd, read_buf, off) {
-                    Ok(g) => g,
-                    Err(_) => return CS_ERR_IO,
+                let Some(swap_file) = r.swap_file.as_ref() else {
+                    return CS_ERR_IO;
                 };
-                if got != ln64 {
-                    return CS_ERR_IO;
-                }
-                if !enc.feed(read_buf, comp_buf) {
-                    return CS_ERR_IO;
+                let mut pos = off;
+                let mut remaining = ln64;
+                while remaining > 0 {
+                    let chunk_len = remaining.min(read_buf.len() as u64) as usize;
+                    let got = match pread_slice(swap_file, &mut read_buf[..chunk_len], pos) {
+                        Ok(g) => g,
+                        Err(_) => return CS_ERR_IO,
+                    };
+                    if got != chunk_len as u64 {
+                        return CS_ERR_IO;
+                    }
+                    if !enc.feed_into(&read_buf[..chunk_len], |chunk| sink.write(chunk)) {
+                        return CS_ERR_IO;
+                    }
+                    pos += chunk_len as u64;
+                    remaining -= chunk_len as u64;
                 }
             } else {
-                if off > r.data.len() as u64
-                    || ln64 > r.data.len() as u64 - off
-                {
+                let data = &r.bucket_data[bucket];
+                if off > data.len() as u64 || ln64 > data.len() as u64 - off {
                     return CS_ERR_CORRUPT;
                 }
                 let start = off as usize;
                 let end = start + ln as usize;
-                if !enc.feed(&r.data[start..end], comp_buf) {
+                if !enc.feed_into(&data[start..end], |chunk| sink.write(chunk)) {
                     return CS_ERR_IO;
                 }
             }
         }
     }
-    if !enc.finish(comp_buf) {
+    if !enc.finish_into(|chunk| sink.write(chunk)) {
         return CS_ERR_IO;
     }
-    if !comp_buf.is_empty() && raw_len > u32::MAX as u64 {
+    if raw_len > u32::MAX as u64 {
         return CS_ERR_IO;
     }
     CS_OK
@@ -948,55 +914,82 @@ fn encode_bucket(
 fn flush_locked(r: &mut LinearRegion) -> i32 {
     let any_dirty = r.dirty.iter().any(|&d| d != 0);
     if !any_dirty {
-        if !r.data.is_empty() {
+        if r.bucket_data.iter().any(|data| !data.is_empty()) {
             r.clear_clean_cache();
         }
         return CS_OK;
     }
 
-    // Preflight every dirty bucket before touching the master file.
-    for pre in 0..LINEAR_BUCKETS {
-        if r.dirty[pre] != 0 {
-            let lrc = r.ensure_loaded(pre as u32);
-            if lrc != CS_OK {
-                return lrc;
-            }
-            if r.bucket_raw_len(pre) > LINEAR_MAX_RAW_BUCKET {
-                return CS_ERR_TOO_LARGE;
-            }
-        }
-    }
-
     let Some(z) = get_zstd() else {
         return CS_ERR_IO;
     };
-    let Some(mut enc) = Encoder::new(z) else {
-        return CS_ERR_IO;
-    };
-    let mut comp_buf: Vec<u8> = Vec::new();
-    let mut read_buf: Vec<u8> = Vec::new();
+    let saved_offsets = r.offsets;
+    let saved_comp_lens = r.comp_lens;
+    let saved_raw_lens = r.raw_lens;
+    let start_file_size = r.file_size;
+    let mut touched_master = false;
+    let mut read_buf = [0u8; 65536];
 
-    for b in 0..LINEAR_BUCKETS {
-        if r.dirty[b] == 0 {
-            continue;
-        }
-        let raw_len = r.bucket_raw_len(b);
-        let erc = encode_bucket(r, &mut enc, &mut comp_buf, &mut read_buf, b);
-        if erc != CS_OK {
-            return erc;
-        }
-        let comp_len = comp_buf.len() as u64;
-        if comp_len == 0 || comp_len > u32::MAX as u64 || raw_len > u32::MAX as u64 {
+    // Encode one dirty bucket at a time and stream compressed output straight to the
+    // master file. This keeps peak RAM bounded to one bucket instead of accumulating
+    // every dirty bucket's uncompressed slots up front.
+    let encode_res = with_tls_encoder(z, |enc| {
+        let Some(write_file) = r.file.as_ref().and_then(|f| f.try_clone().ok()) else {
             return CS_ERR_IO;
+        };
+        for b in 0..LINEAR_BUCKETS {
+            if r.dirty[b] == 0 {
+                continue;
+            }
+            let lrc = r.ensure_loaded(b as u32);
+            if lrc != CS_OK {
+                return lrc;
+            }
+            let raw_len = r.bucket_raw_len(b);
+            if raw_len > LINEAR_MAX_RAW_BUCKET {
+                return CS_ERR_TOO_LARGE;
+            }
+            let off = r.file_size;
+            let mut sink = MasterSink {
+                file: &write_file,
+                start: off,
+                pos: off,
+            };
+            touched_master = true;
+            let erc = encode_bucket(r, enc, &mut read_buf, b, &mut sink);
+            if erc != CS_OK {
+                return erc;
+            }
+            let comp_len = sink.len();
+            if comp_len == 0 || comp_len > u32::MAX as u64 {
+                return CS_ERR_IO;
+            }
+            r.offsets[b] = off;
+            r.comp_lens[b] = comp_len as u32;
+            r.raw_lens[b] = raw_len as u32;
+            r.file_size = off + comp_len;
+            // Free this bucket's uncompressed cache before moving to the next one.
+            r.unload_bucket(b);
         }
-        let off = r.file_size;
-        if pwrite_slice(r.fd, &comp_buf, off).is_err() {
-            return CS_ERR_IO;
+        CS_OK
+    });
+    let encode_rc = encode_res.unwrap_or(CS_ERR_IO);
+    if encode_rc != CS_OK {
+        r.offsets = saved_offsets;
+        r.comp_lens = saved_comp_lens;
+        r.raw_lens = saved_raw_lens;
+        r.file_size = start_file_size;
+        if touched_master {
+            if let Some(file) = r.file.as_ref() {
+                let _ = ftruncate_file(file, start_file_size);
+            }
         }
-        r.offsets[b] = off;
-        r.comp_lens[b] = comp_len as u32;
-        r.raw_lens[b] = raw_len as u32;
-        r.file_size = off + comp_len;
+        for b in 0..LINEAR_BUCKETS {
+            if r.dirty[b] != 0 {
+                r.unload_bucket(b);
+            }
+        }
+        return encode_rc;
     }
 
     let mut hdr = [0u8; 512];
@@ -1008,16 +1001,34 @@ fn flush_locked(r: &mut LinearRegion) -> i32 {
         put_le32(&mut hdr, base + 8, r.comp_lens[b]);
         put_le32(&mut hdr, base + 12, r.raw_lens[b]);
     }
-    if pwrite_slice(r.fd, &hdr, 0).is_err() || !fsync_fd(r.fd) {
+    let Some(file) = r.file.as_ref() else {
+        return CS_ERR_IO;
+    };
+    if pwrite_slice(file, &hdr, 0).is_err() || !fsync_file(file) {
         return CS_ERR_IO;
     }
-    if r.swap_fd >= 0 && r.swap_size > 0 && ftruncate_fd(r.swap_fd, 0) {
-        r.swap_size = 0;
+    // The master header is durable before the journal is cleared. Persist the journal
+    // truncation too, otherwise a crash could resurrect stale records that would be
+    // replayed after newer journal writes. If truncation fails, keep swap_size so new
+    // puts append after the old records (which are idempotent against the new master).
+    let mut journal_ok = true;
+    if let Some(swap_file) = r.swap_file.as_ref() {
+        if r.swap_size > 0 {
+            if ftruncate_file(swap_file, 0) {
+                r.swap_size = 0;
+                if !fsync_file(swap_file) {
+                    journal_ok = false;
+                }
+            } else {
+                journal_ok = false;
+            }
+        }
     }
 
     for b in 0..LINEAR_BUCKETS {
         r.dirty[b] = 0;
         r.loaded[b] = 0;
+        r.bucket_data[b] = Vec::new();
         for s in 0..LINEAR_SLOTS_PER_BUCKET {
             let idx = b * LINEAR_SLOTS_PER_BUCKET + s;
             r.in_swap[idx] = 0;
@@ -1026,17 +1037,15 @@ fn flush_locked(r: &mut LinearRegion) -> i32 {
             r.slot_ver[idx] = 0;
         }
     }
-    r.data = Vec::new();
-    CS_OK
+    if journal_ok { CS_OK } else { CS_ERR_IO }
 }
 
 fn compact_locked(r: &mut LinearRegion) -> bool {
     let tmp_path = format!("{}.tmp", r.path);
     unlink_quiet(&tmp_path);
-    let tfd = open_region_fd(&tmp_path, false);
-    if tfd < 0 {
+    let Some(tfile) = open_region_file(&tmp_path, false) else {
         return false;
-    }
+    };
     let mut hdr = [0u8; 512];
     put_le32(&mut hdr, 0, LINEAR_MAGIC);
     put_le32(&mut hdr, 4, LINEAR_VERSION);
@@ -1049,28 +1058,28 @@ fn compact_locked(r: &mut LinearRegion) -> bool {
         }
     }
     let mut comp: Vec<u8> = Vec::new();
-    if max_cl > 0 {
-        if comp.try_reserve_exact(max_cl as usize).is_err() {
-            let _ = close_fd(tfd);
-            unlink_quiet(&tmp_path);
-            return false;
-        }
+    if max_cl > 0 && comp.try_reserve_exact(max_cl as usize).is_err() {
+        drop(tfile);
+        unlink_quiet(&tmp_path);
+        return false;
     }
+    let Some(src_file) = r.file.as_ref() else {
+        drop(tfile);
+        unlink_quiet(&tmp_path);
+        return false;
+    };
     for b in 0..LINEAR_BUCKETS {
         let cl = r.comp_lens[b] as u64;
         if cl > 0 {
             comp.resize(cl as usize, 0);
-            let got = match pread_slice(r.fd, &mut comp[..cl as usize], r.offsets[b]) {
-                Ok(g) => g,
-                Err(_) => 0,
-            };
+            let got = pread_slice(src_file, &mut comp[..cl as usize], r.offsets[b]).unwrap_or(0);
             if got != cl {
-                let _ = close_fd(tfd);
+                drop(tfile);
                 unlink_quiet(&tmp_path);
                 return false;
             }
-            if pwrite_slice(tfd, &comp[..cl as usize], new_off).is_err() {
-                let _ = close_fd(tfd);
+            if pwrite_slice(&tfile, &comp[..cl as usize], new_off).is_err() {
+                drop(tfile);
                 unlink_quiet(&tmp_path);
                 return false;
             }
@@ -1082,14 +1091,13 @@ fn compact_locked(r: &mut LinearRegion) -> bool {
             put_le32(&mut hdr, base + 12, r.raw_lens[b]);
         }
     }
-    if pwrite_slice(tfd, &hdr, 0).is_err() || !fsync_fd(tfd) {
-        let _ = close_fd(tfd);
+    if pwrite_slice(&tfile, &hdr, 0).is_err() || !fsync_file(&tfile) {
+        drop(tfile);
         unlink_quiet(&tmp_path);
         return false;
     }
-    let _ = close_fd(tfd);
-    let _ = close_fd(r.fd);
-    r.fd = -1;
+    drop(tfile);
+    r.file = None;
     if !rename_path(&tmp_path, &r.path) {
         unlink_quiet(&tmp_path);
         return false;
@@ -1100,24 +1108,16 @@ fn compact_locked(r: &mut LinearRegion) -> bool {
 }
 
 fn close_linear(r: &mut LinearRegion) -> i32 {
-    let mut rc = flush_locked(r);
+    let rc = flush_locked(r);
     let mut live: u64 = LINEAR_HEADER_BYTES;
     for &cl in &r.comp_lens {
         live += cl as u64;
     }
-    if rc == CS_OK && r.fd >= 0 && r.file_size > live + live / 4 + 1_048_576 {
+    if rc == CS_OK && r.file.is_some() && r.file_size > live + live / 4 + 1_048_576 {
         let _ = compact_locked(r);
     }
-    if r.fd >= 0 {
-        if !close_fd(r.fd) {
-            rc = CS_ERR_IO;
-        }
-        r.fd = -1;
-    }
-    if r.swap_fd >= 0 {
-        let _ = close_fd(r.swap_fd);
-        r.swap_fd = -1;
-    }
+    r.file = None;
+    r.swap_file = None;
     if rc == CS_OK {
         unlink_quiet(&r.swap_path);
     }
@@ -1133,10 +1133,11 @@ fn put_locked(r: &mut LinearRegion, x: i32, z: i32, data: &[u8]) -> i32 {
     let idx32 = region_index(x, z);
     let idx = idx32 as usize;
     let bucket = idx32 >> 6;
-    let rc = r.ensure_loaded(bucket);
-    if rc != CS_OK {
-        return rc;
-    }
+    // Stage directly into the .swp journal without decompressing the master bucket;
+    // flush_locked loads untouched slots lazily when committing dirty buckets.
+    let Some(swap_file) = r.swap_file.as_ref() else {
+        return CS_ERR_IO;
+    };
     let ver = data[4];
     let off = r.swap_size;
     let mut hdr = [0u8; LINEAR_SWAP_HDR as usize];
@@ -1144,10 +1145,10 @@ fn put_locked(r: &mut LinearRegion, x: i32, z: i32, data: &[u8]) -> i32 {
     put_le32(&mut hdr, 4, idx32);
     put_le32(&mut hdr, 8, payload_len as u32);
     hdr[12] = ver;
-    if pwrite_slice(r.swap_fd, &hdr, off).is_err() {
+    if pwrite_slice(swap_file, &hdr, off).is_err() {
         return CS_ERR_IO;
     }
-    if payload_len > 0 && pwrite_slice(r.swap_fd, &data[5..], off + LINEAR_SWAP_HDR).is_err() {
+    if payload_len > 0 && pwrite_slice(swap_file, &data[5..], off + LINEAR_SWAP_HDR).is_err() {
         return CS_ERR_IO;
     }
     r.swap_size = off + LINEAR_SWAP_HDR + payload_len;
@@ -1163,17 +1164,30 @@ fn clear_locked(r: &mut LinearRegion, x: i32, z: i32) -> i32 {
     let idx32 = region_index(x, z);
     let idx = idx32 as usize;
     let bucket = idx32 >> 6;
-    let rc = r.ensure_loaded(bucket);
-    if rc != CS_OK {
-        return rc;
+    let bi = bucket as usize;
+    let sw = r.in_swap[idx];
+    if sw == 2 {
+        return CS_OK;
     }
-    if r.slot_len[idx] != 0 || r.in_swap[idx] == 1 {
+    if sw == 0 {
+        if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 {
+            return CS_OK;
+        }
+        let rc = r.ensure_loaded(bucket);
+        if rc != CS_OK {
+            return rc;
+        }
+    }
+    if r.slot_len[idx] != 0 || sw == 1 {
+        let Some(swap_file) = r.swap_file.as_ref() else {
+            return CS_ERR_IO;
+        };
         let off = r.swap_size;
         let mut hdr = [0u8; LINEAR_SWAP_HDR as usize];
         put_le32(&mut hdr, 0, LINEAR_SWAP_MAGIC);
         put_le32(&mut hdr, 4, idx32);
         put_le32(&mut hdr, 8, 0);
-        if pwrite_slice(r.swap_fd, &hdr, off).is_err() {
+        if pwrite_slice(swap_file, &hdr, off).is_err() {
             return CS_ERR_IO;
         }
         r.swap_size = off + LINEAR_SWAP_HDR;
@@ -1181,28 +1195,39 @@ fn clear_locked(r: &mut LinearRegion, x: i32, z: i32) -> i32 {
         r.slot_ver[idx] = 0;
         r.slot_off[idx] = 0;
         r.in_swap[idx] = 2;
-        r.dirty[bucket as usize] = 1;
+        r.dirty[bi] = 1;
     }
     CS_OK
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ChunkMeta {
+    len: usize,
+    version: u8,
+}
+
 fn read_chunk_locked(
     r: &mut LinearRegion,
     x: i32,
     z: i32,
-    out: Option<*mut u8>,
-    out_cap: usize,
-    out_len: *mut usize,
-    out_version: *mut u8,
-    out_external: *mut i32,
+    out: Option<&mut [u8]>,
+    meta: &mut Option<ChunkMeta>,
 ) -> i32 {
     let idx32 = region_index(x, z);
     let idx = idx32 as usize;
     let bucket = idx32 >> 6;
-    let rc = r.ensure_loaded(bucket);
-    if rc != CS_OK {
-        return rc;
+    let bi = bucket as usize;
+    let sw = r.in_swap[idx];
+    if sw == 2 {
+        return CS_ERR_NOT_FOUND;
+    }
+    if sw == 0 {
+        if r.loaded[bi] == 0 && r.comp_lens[bi] == 0 {
+            return CS_ERR_NOT_FOUND;
+        }
+        let rc = r.ensure_loaded(bucket);
+        if rc != CS_OK {
+            return rc;
+        }
     }
     let need = r.slot_len[idx] as u64;
     if need == 0 {
@@ -1213,39 +1238,37 @@ fn read_chunk_locked(
         if off > r.swap_size || need > r.swap_size - off {
             return CS_ERR_CORRUPT;
         }
-    } else if off > r.data.len() as u64 || need > r.data.len() as u64 - off {
+    } else if off > r.bucket_data[bi].len() as u64
+        || need > r.bucket_data[bi].len() as u64 - off
+    {
         return CS_ERR_CORRUPT;
     }
-    unsafe {
-        if !out_len.is_null() {
-            out_len.write(need as usize);
-        }
-        if !out_version.is_null() {
-            out_version.write(r.slot_ver[idx]);
-        }
-        if !out_external.is_null() {
-            out_external.write(0);
-        }
-    }
+    let need_usize = need as usize;
+    *meta = Some(ChunkMeta {
+        len: need_usize,
+        version: r.slot_ver[idx],
+    });
     match out {
-        Some(op) => {
-            if out_cap < need as usize {
+        Some(buf) => {
+            if buf.len() < need_usize {
                 return CS_ERR_TOO_LARGE;
             }
             if r.in_swap[idx] != 0 {
-                if !pread_raw_full(r.swap_fd, op, need, off) {
+                let Some(swap_file) = r.swap_file.as_ref() else {
                     return CS_ERR_IO;
+                };
+                match pread_slice(swap_file, &mut buf[..need_usize], off) {
+                    Ok(got) if got == need => return CS_OK,
+                    _ => return CS_ERR_IO,
                 }
-                return CS_OK;
             }
             let start = off as usize;
-            let end = start + need as usize;
-            if end > r.data.len() {
+            let end = start + need_usize;
+            let data = &r.bucket_data[bi];
+            if end > data.len() {
                 return CS_ERR_CORRUPT;
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(r.data.as_ptr().add(start), op, need as usize);
-            }
+            buf[..need_usize].copy_from_slice(&data[start..end]);
             CS_OK
         }
         None => CS_ERR_TOO_LARGE,
@@ -1354,10 +1377,13 @@ fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid NUL-terminated C string.
 unsafe fn cstr_to_owned(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
+    // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated C string.
     let c = unsafe { CStr::from_ptr(ptr) };
     c.to_str().ok().map(|s| s.to_owned())
 }
@@ -1422,8 +1448,8 @@ pub extern "C" fn cs_region_close(handle: u64) -> i32 {
         }
         let rc = close_linear(&mut guard);
         guard.closed = true;
-        guard.fd = -1;
-        guard.swap_fd = -1;
+        guard.file = None;
+        guard.swap_file = None;
         rc
     })
 }
@@ -1443,19 +1469,33 @@ pub extern "C" fn cs_region_get(
         if out_len.is_null() {
             return CS_ERR_INVALID_ARG;
         }
-        let out_opt = if out.is_null() { None } else { Some(out) };
-        with_region(handle, CS_ERR_INVALID_ARG, CS_ERR_INVALID_ARG, |r| {
-            read_chunk_locked(
-                r,
-                x,
-                z,
-                out_opt,
-                out_cap,
-                out_len,
-                out_version,
-                out_external,
-            )
-        })
+        if !out.is_null() && out_cap > isize::MAX as usize {
+            return CS_ERR_INVALID_ARG;
+        }
+        // SAFETY: Caller guarantees `out` (when non-null) is valid for `out_cap` writable bytes.
+        let out_opt = if out.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts_mut(out, out_cap) })
+        };
+        let mut meta = None;
+        let rc = with_region(handle, CS_ERR_INVALID_ARG, CS_ERR_INVALID_ARG, |r| {
+            read_chunk_locked(r, x, z, out_opt, &mut meta)
+        });
+        if let Some(m) = meta {
+            // SAFETY: Caller guarantees `out_len` (checked non-null) and optional
+            // `out_version`/`out_external` pointers are valid for writes.
+            unsafe {
+                out_len.write(m.len);
+                if !out_version.is_null() {
+                    out_version.write(m.version);
+                }
+                if !out_external.is_null() {
+                    out_external.write(0);
+                }
+            }
+        }
+        rc
     })
 }
 
@@ -1532,8 +1572,8 @@ pub extern "C" fn cs_region_recover(handle: u64, retire: c_int) -> i32 {
             if !guard.closed {
                 let _ = close_linear(&mut guard);
                 guard.closed = true;
-                guard.fd = -1;
-                guard.swap_fd = -1;
+                guard.file = None;
+                guard.swap_file = None;
             }
             CS_OK
         } else {
@@ -1541,4 +1581,90 @@ pub extern "C" fn cs_region_recover(handle: u64, retire: c_int) -> i32 {
             if exists { CS_OK } else { CS_ERR_INVALID_ARG }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn region_put_get_flush_reopen_clear_lifecycle() {
+        assert_eq!(cs_region_abi_version(), 2);
+        let dir = std::env::temp_dir().join(format!("cs_region_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("r.0.0.b_linear");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.swp", path.display()));
+
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+
+        assert_eq!(cs_region_file_exists(c_path.as_ptr()), 0);
+        let h = cs_region_open_linear(c_path.as_ptr(), c_dir.as_ptr(), 0, 3);
+        assert_ne!(h, 0);
+        assert_eq!(cs_region_file_exists(c_path.as_ptr()), 1);
+        assert_eq!(cs_region_has(h, 2, 3), 0);
+
+        // 5-byte prefix (4-byte len + 1-byte version=3) + payload
+        let payload = b"hello b_linear chunk payload!";
+        let mut record = vec![0u8; 5 + payload.len()];
+        record[4] = 3;
+        record[5..].copy_from_slice(payload);
+
+        assert_eq!(cs_region_put(h, 2, 3, record.as_ptr(), record.len()), CS_OK);
+        assert_eq!(cs_region_has(h, 2, 3), 1);
+        assert_eq!(cs_region_exists(h, 2, 3), 1);
+
+        // Size query from swap journal
+        let mut out_len = 0usize;
+        let mut out_ver = 0u8;
+        let mut out_ext = -1i32;
+        assert_eq!(
+            cs_region_get(h, 2, 3, std::ptr::null_mut(), 0, &mut out_len, &mut out_ver, &mut out_ext),
+            CS_ERR_TOO_LARGE
+        );
+        assert_eq!(out_len, payload.len());
+        assert_eq!(out_ver, 3);
+        assert_eq!(out_ext, 0);
+
+        // Read from swap journal
+        let mut buf = vec![0u8; out_len];
+        assert_eq!(
+            cs_region_get(h, 2, 3, buf.as_mut_ptr(), buf.len(), &mut out_len, &mut out_ver, &mut out_ext),
+            CS_OK
+        );
+        assert_eq!(&buf, payload);
+
+        // Flush to Zstd-compressed bucket, then read back from master file
+        assert_eq!(cs_region_flush(h), CS_OK);
+        buf.fill(0);
+        assert_eq!(
+            cs_region_get(h, 2, 3, buf.as_mut_ptr(), buf.len(), &mut out_len, &mut out_ver, &mut out_ext),
+            CS_OK
+        );
+        assert_eq!(&buf, payload);
+
+        // Close and verify stale handle fails
+        assert_eq!(cs_region_close(h), CS_OK);
+        assert_eq!(cs_region_close(h), CS_ERR_INVALID_ARG);
+        assert_eq!(cs_region_has(h, 2, 3), 0);
+
+        // Reopen and verify persistence + clear
+        let h2 = cs_region_open_linear(c_path.as_ptr(), c_dir.as_ptr(), 0, 3);
+        assert_ne!(h2, 0);
+        assert_eq!(cs_region_has(h2, 2, 3), 1);
+        buf.fill(0);
+        assert_eq!(
+            cs_region_get(h2, 2, 3, buf.as_mut_ptr(), buf.len(), &mut out_len, &mut out_ver, &mut out_ext),
+            CS_OK
+        );
+        assert_eq!(&buf, payload);
+
+        assert_eq!(cs_region_clear(h2, 2, 3), CS_OK);
+        assert_eq!(cs_region_has(h2, 2, 3), 0);
+        assert_eq!(cs_region_close(h2), CS_OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

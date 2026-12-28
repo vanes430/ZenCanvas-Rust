@@ -910,7 +910,7 @@ fn rarity(rarity_type: u32, rarity_factor: f64) -> f64 {
 
 struct EvalCtx<'a> {
     bank: &'a Bank,
-    flat_caches: *const f64,
+    flat_caches: &'a [f64],
     flat_count: u32,
     flat_size: u32,
     local_x: i64,
@@ -923,7 +923,7 @@ struct EvalCtx<'a> {
 }
 
 fn eval_flat_cache(ctx: &mut EvalCtx, flat_idx: u32) -> f64 {
-    if ctx.flat_caches.is_null() || ctx.flat_count == 0 || ctx.flat_size == 0 {
+    if ctx.flat_caches.is_empty() || ctx.flat_count == 0 || ctx.flat_size == 0 {
         ctx.err = CS_ERR_INVALID_ARG;
         return 0.0;
     }
@@ -941,29 +941,31 @@ fn eval_flat_cache(ctx: &mut EvalCtx, flat_idx: u32) -> f64 {
         return 0.0;
     }
     let fs = ctx.flat_size as u64;
-    if fs > u64::MAX / fs {
+    let Some(plane) = fs.checked_mul(fs) else {
         ctx.err = CS_ERR_TOO_LARGE;
         return 0.0;
-    }
-    let plane = fs * fs;
-    let fidx = flat_idx as u64;
-    if fidx != 0 && plane > u64::MAX / fidx {
+    };
+    let Some(base) = (flat_idx as u64).checked_mul(plane) else {
         ctx.err = CS_ERR_TOO_LARGE;
         return 0.0;
-    }
-    let base = fidx * plane;
+    };
     let zoff = (ctx.local_z as u64) * fs;
     let lx = ctx.local_x as u64;
-    if base > u64::MAX - zoff || base + zoff > u64::MAX - lx {
+    let Some(idx) = base.checked_add(zoff).and_then(|v| v.checked_add(lx)) else {
         ctx.err = CS_ERR_TOO_LARGE;
         return 0.0;
-    }
-    let idx = base + zoff + lx;
-    if idx > usize::MAX as u64 {
+    };
+    let Ok(idx_usize) = usize::try_from(idx) else {
         ctx.err = CS_ERR_TOO_LARGE;
         return 0.0;
+    };
+    match ctx.flat_caches.get(idx_usize) {
+        Some(&v) => v,
+        None => {
+            ctx.err = CS_ERR_TOO_LARGE;
+            0.0
+        }
     }
-    unsafe { *ctx.flat_caches.add(idx as usize) }
 }
 
 fn eval_noise_node(ctx: &mut EvalCtx, nd: &Node) -> f64 {
@@ -1013,22 +1015,19 @@ fn eval_blended_node(ctx: &mut EvalCtx, nd: &Node) -> f64 {
 fn eval_tape(
     prog: &Program,
     ctx: &mut EvalCtx,
-    regs: *mut f64,
-    stamp: *mut u32,
-    stack: *mut u32,
+    regs: &mut [f64],
+    stamp: &mut [u32],
+    stack: &mut [u32],
 ) -> f64 {
     let nodes = &prog.nodes;
     let generation = ctx.generation;
-    unsafe {
-        *stack = prog.output;
-    }
+    stack[0] = prog.output;
     let mut sp: usize = 1;
 
     while sp > 0 {
-        let i = unsafe { *stack.add(sp - 1) };
+        let i = stack[sp - 1];
         let iu = i as usize;
-        let already = unsafe { *stamp.add(iu) == generation };
-        if already {
+        if stamp[iu] == generation {
             sp -= 1;
             continue;
         }
@@ -1041,246 +1040,172 @@ fn eval_tape(
         };
         let op = nd.op;
         if op == OP_CONST {
-            unsafe {
-                *regs.add(iu) = nd.d0;
-                *stamp.add(iu) = generation;
-            }
+            regs[iu] = nd.d0;
+            stamp[iu] = generation;
             sp -= 1;
         } else if op == OP_Y_CLAMPED_GRADIENT {
             let v = y_clamped_gradient(nd.i0, nd.i1, nd.d0, nd.d1, ctx.block_y);
-            unsafe {
-                *regs.add(iu) = v;
-                *stamp.add(iu) = generation;
-            }
+            regs[iu] = v;
+            stamp[iu] = generation;
             sp -= 1;
         } else if op == OP_FLAT_CACHE {
             let v = eval_flat_cache(ctx, nd.a);
             if ctx.err != CS_OK {
                 return 0.0;
             }
-            unsafe {
-                *regs.add(iu) = v;
-                *stamp.add(iu) = generation;
-            }
+            regs[iu] = v;
+            stamp[iu] = generation;
             sp -= 1;
         } else if op == OP_BLENDED {
             let v = eval_blended_node(ctx, &nd);
             if ctx.err != CS_OK {
                 return 0.0;
             }
-            unsafe {
-                *regs.add(iu) = v;
-                *stamp.add(iu) = generation;
-            }
+            regs[iu] = v;
+            stamp[iu] = generation;
             sp -= 1;
         } else if op == OP_NOISE {
             let v = eval_noise_node(ctx, &nd);
             if ctx.err != CS_OK {
                 return 0.0;
             }
-            unsafe {
-                *regs.add(iu) = v;
-                *stamp.add(iu) = generation;
-            }
+            regs[iu] = v;
+            stamp[iu] = generation;
             sp -= 1;
         } else if op == OP_ADD {
             let au = nd.a as usize;
             let bu = nd.b as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
-            } else if unsafe { *stamp.add(bu) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.b;
-                }
+            } else if stamp[bu] != generation {
+                stack[sp] = nd.b;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                let bv = unsafe { *regs.add(bu) };
-                unsafe {
-                    *regs.add(iu) = av + bv;
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = regs[au] + regs[bu];
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_MUL {
             let au = nd.a as usize;
             let bu = nd.b as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
+                let av = regs[au];
                 if av == 0.0 {
-                    unsafe {
-                        *regs.add(iu) = 0.0;
-                        *stamp.add(iu) = generation;
-                    }
+                    regs[iu] = 0.0;
+                    stamp[iu] = generation;
                     sp -= 1;
-                } else if unsafe { *stamp.add(bu) } != generation {
-                    unsafe {
-                        *stack.add(sp) = nd.b;
-                    }
+                } else if stamp[bu] != generation {
+                    stack[sp] = nd.b;
                     sp += 1;
                 } else {
-                    let bv = unsafe { *regs.add(bu) };
-                    unsafe {
-                        *regs.add(iu) = av * bv;
-                        *stamp.add(iu) = generation;
-                    }
+                    regs[iu] = av * regs[bu];
+                    stamp[iu] = generation;
                     sp -= 1;
                 }
             }
         } else if op == OP_MIN {
             let au = nd.a as usize;
             let bu = nd.b as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
-            } else if unsafe { *stamp.add(bu) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.b;
-                }
+            } else if stamp[bu] != generation {
+                stack[sp] = nd.b;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                let bv = unsafe { *regs.add(bu) };
-                unsafe {
-                    *regs.add(iu) = java_min(av, bv);
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = java_min(regs[au], regs[bu]);
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_MAX {
             let au = nd.a as usize;
             let bu = nd.b as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
-            } else if unsafe { *stamp.add(bu) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.b;
-                }
+            } else if stamp[bu] != generation {
+                stack[sp] = nd.b;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                let bv = unsafe { *regs.add(bu) };
-                unsafe {
-                    *regs.add(iu) = java_max(av, bv);
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = java_max(regs[au], regs[bu]);
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_MUL_IMM {
             let au = nd.a as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                unsafe {
-                    *regs.add(iu) = av * nd.d0;
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = regs[au] * nd.d0;
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_ADD_IMM {
             let au = nd.a as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                unsafe {
-                    *regs.add(iu) = av + nd.d0;
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = regs[au] + nd.d0;
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_CLAMP {
             let au = nd.a as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                unsafe {
-                    *regs.add(iu) = mth_clamp(av, nd.d0, nd.d1);
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = mth_clamp(regs[au], nd.d0, nd.d1);
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_MAPPED {
             let au = nd.a as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
-                unsafe {
-                    *regs.add(iu) = mapped_transform(nd.sub, av);
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = mapped_transform(nd.sub, regs[au]);
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else if op == OP_RANGE_CHOICE {
             let au = nd.a as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
+                let av = regs[au];
                 let branch = if av >= nd.d0 && av < nd.d1 { nd.b } else { nd.c };
                 let bu = branch as usize;
-                if unsafe { *stamp.add(bu) } != generation {
-                    unsafe {
-                        *stack.add(sp) = branch;
-                    }
+                if stamp[bu] != generation {
+                    stack[sp] = branch;
                     sp += 1;
                 } else {
-                    let bv = unsafe { *regs.add(bu) };
-                    unsafe {
-                        *regs.add(iu) = bv;
-                        *stamp.add(iu) = generation;
-                    }
+                    regs[iu] = regs[bu];
+                    stamp[iu] = generation;
                     sp -= 1;
                 }
             }
         } else if op == OP_WEIRD_SCALED {
             let au = nd.a as usize;
-            if unsafe { *stamp.add(au) } != generation {
-                unsafe {
-                    *stack.add(sp) = nd.a;
-                }
+            if stamp[au] != generation {
+                stack[sp] = nd.a;
                 sp += 1;
             } else {
-                let av = unsafe { *regs.add(au) };
+                let av = regs[au];
                 let v = eval_weird_scaled(ctx, &nd, av);
                 if ctx.err != CS_OK {
                     return 0.0;
                 }
-                unsafe {
-                    *regs.add(iu) = v;
-                    *stamp.add(iu) = generation;
-                }
+                regs[iu] = v;
+                stamp[iu] = generation;
                 sp -= 1;
             }
         } else {
@@ -1288,7 +1213,7 @@ fn eval_tape(
             return 0.0;
         }
     }
-    unsafe { *regs.add(prog.output as usize) }
+    regs[prog.output as usize]
 }
 
 // ------------------------------------------------------------------ C ABI: noise/tape
@@ -1372,41 +1297,61 @@ pub extern "C" fn cs_wg_slice_eval(
     if n == 0 {
         return CS_OK;
     }
-    if out.is_null() {
+    let n_usize = n as usize;
+    if out.is_null() || n_usize > isize::MAX as usize / std::mem::size_of::<f64>() {
         return CS_ERR_INVALID_ARG;
     }
-    if flat_count > 0 && (flat_caches.is_null() || flat_size == 0) {
-        return CS_ERR_INVALID_ARG;
-    }
+    let flat_slice: &[f64] = if flat_count > 0 {
+        if flat_caches.is_null() || flat_size == 0 {
+            return CS_ERR_INVALID_ARG;
+        }
+        let Some(total) = (flat_count as usize)
+            .checked_mul(flat_size as usize)
+            .and_then(|v| v.checked_mul(flat_size as usize))
+        else {
+            return CS_ERR_TOO_LARGE;
+        };
+        if total > isize::MAX as usize / std::mem::size_of::<f64>() {
+            return CS_ERR_TOO_LARGE;
+        }
+        // SAFETY: Caller guarantees `flat_caches` is valid and aligned for `total` f64 elements.
+        unsafe { std::slice::from_raw_parts(flat_caches, total) }
+    } else {
+        &[]
+    };
+
     let need_scratch = prog_arc.scratch_bytes as usize;
     if scratch.is_null() || scratch_bytes < need_scratch {
         return CS_ERR_TOO_LARGE;
     }
 
-    let base = scratch as usize as u64;
-    let aligned = (base.wrapping_add(7)) & 0xFFFF_FFFF_FFFF_FFF8;
-    let pad = aligned.wrapping_sub(base) as usize;
+    let pad = scratch.align_offset(std::mem::align_of::<f64>());
     let count = prog_arc.nodes.len();
-    let need = count * 16;
-    if pad > scratch_bytes || scratch_bytes - pad < need {
+    let Some(need) = count.checked_mul(16) else {
+        return CS_ERR_TOO_LARGE;
+    };
+    if pad == usize::MAX || pad > scratch_bytes || scratch_bytes - pad < need {
         return CS_ERR_TOO_LARGE;
     }
 
-    let aligned_ptr = (scratch as usize + pad) as *mut u8;
-    let regs = aligned_ptr as *mut f64;
-    let stamp = unsafe { aligned_ptr.add(count * 8) } as *mut u32;
-    let stack = unsafe { aligned_ptr.add(count * 12) } as *mut u32;
-    for i in 0..count {
-        unsafe {
-            *stamp.add(i) = 0;
-        }
-    }
+    // SAFETY: `aligned_ptr` is 8-byte aligned within `scratch` with at least `count * 16` bytes
+    // available, partitioned into three disjoint regions: `regs` (count * 8), `stamp` (count * 4),
+    // and `stack` (count * 4). `out` is valid for `n_usize` f64 writes.
+    let (regs, stamp, stack, out_slice) = unsafe {
+        let aligned_ptr = scratch.add(pad);
+        let regs = std::slice::from_raw_parts_mut(aligned_ptr as *mut f64, count);
+        let stamp = std::slice::from_raw_parts_mut(aligned_ptr.add(count * 8) as *mut u32, count);
+        let stack = std::slice::from_raw_parts_mut(aligned_ptr.add(count * 12) as *mut u32, count);
+        let out_slice = std::slice::from_raw_parts_mut(out, n_usize);
+        (regs, stamp, stack, out_slice)
+    };
+    stamp.fill(0);
 
     let quart_x = block_x >> 2;
     let quart_z = block_z >> 2;
     let mut ctx = EvalCtx {
         bank: &bank_arc,
-        flat_caches,
+        flat_caches: flat_slice,
         flat_count,
         flat_size,
         local_x: quart_x as i64 - first_noise_x as i64,
@@ -1418,17 +1363,15 @@ pub extern "C" fn cs_wg_slice_eval(
         err: CS_OK,
     };
 
-    for yi in 0..n as u64 {
+    for (yi, dst) in out_slice.iter_mut().enumerate() {
         ctx.block_y = (y0 as u32).wrapping_add((yi as u32).wrapping_mul(dy as u32)) as i32;
-        ctx.generation = (yi + 1) as u32;
+        ctx.generation = (yi as u32) + 1;
         ctx.err = CS_OK;
         let v = eval_tape(&prog_arc, &mut ctx, regs, stamp, stack);
         if ctx.err != CS_OK {
             return ctx.err;
         }
-        unsafe {
-            *out.add(yi as usize) = v;
-        }
+        *dst = v;
     }
     CS_OK
 }
@@ -1466,24 +1409,24 @@ pub extern "C" fn cs_wg_improved_batch(
         || y_scale.is_null()
         || y_fudge.is_null()
         || out.is_null()
+        || n > isize::MAX as usize / std::mem::size_of::<f64>()
     {
         return CS_ERR_INVALID_ARG;
     }
+    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs, y_scales, y_fudges, outs) = unsafe {
+        (
+            std::slice::from_raw_parts(x, n),
+            std::slice::from_raw_parts(y, n),
+            std::slice::from_raw_parts(z, n),
+            std::slice::from_raw_parts(y_scale, n),
+            std::slice::from_raw_parts(y_fudge, n),
+            std::slice::from_raw_parts_mut(out, n),
+        )
+    };
     let imp = &bank_arc.improved[id as usize];
     for i in 0..n {
-        let v = unsafe {
-            improved_noise(
-                imp,
-                *x.add(i),
-                *y.add(i),
-                *z.add(i),
-                *y_scale.add(i),
-                *y_fudge.add(i),
-            )
-        };
-        unsafe {
-            *out.add(i) = v;
-        }
+        outs[i] = improved_noise(imp, xs[i], ys[i], zs[i], y_scales[i], y_fudges[i]);
     }
     CS_OK
 }
@@ -1511,15 +1454,26 @@ pub extern "C" fn cs_wg_perlin_batch(
     if n == 0 {
         return CS_OK;
     }
-    if x.is_null() || y.is_null() || z.is_null() || out.is_null() {
+    if x.is_null()
+        || y.is_null()
+        || z.is_null()
+        || out.is_null()
+        || n > isize::MAX as usize / std::mem::size_of::<f64>()
+    {
         return CS_ERR_INVALID_ARG;
     }
+    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs, outs) = unsafe {
+        (
+            std::slice::from_raw_parts(x, n),
+            std::slice::from_raw_parts(y, n),
+            std::slice::from_raw_parts(z, n),
+            std::slice::from_raw_parts_mut(out, n),
+        )
+    };
     let p = &bank_arc.perlin[id as usize];
     for i in 0..n {
-        let v = unsafe { perlin_get_value(p, *x.add(i), *y.add(i), *z.add(i)) };
-        unsafe {
-            *out.add(i) = v;
-        }
+        outs[i] = perlin_get_value(p, xs[i], ys[i], zs[i]);
     }
     CS_OK
 }
@@ -1547,15 +1501,26 @@ pub extern "C" fn cs_wg_normal_batch(
     if n == 0 {
         return CS_OK;
     }
-    if x.is_null() || y.is_null() || z.is_null() || out.is_null() {
+    if x.is_null()
+        || y.is_null()
+        || z.is_null()
+        || out.is_null()
+        || n > isize::MAX as usize / std::mem::size_of::<f64>()
+    {
         return CS_ERR_INVALID_ARG;
     }
+    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs, outs) = unsafe {
+        (
+            std::slice::from_raw_parts(x, n),
+            std::slice::from_raw_parts(y, n),
+            std::slice::from_raw_parts(z, n),
+            std::slice::from_raw_parts_mut(out, n),
+        )
+    };
     let normal = &bank_arc.normal[id as usize];
     for i in 0..n {
-        let v = unsafe { normal_get_value(normal, *x.add(i), *y.add(i), *z.add(i)) };
-        unsafe {
-            *out.add(i) = v;
-        }
+        outs[i] = normal_get_value(normal, xs[i], ys[i], zs[i]);
     }
     CS_OK
 }
@@ -1583,15 +1548,26 @@ pub extern "C" fn cs_wg_blended_batch(
     if n == 0 {
         return CS_OK;
     }
-    if block_x.is_null() || block_y.is_null() || block_z.is_null() || out.is_null() {
+    if block_x.is_null()
+        || block_y.is_null()
+        || block_z.is_null()
+        || out.is_null()
+        || n > isize::MAX as usize / std::mem::size_of::<f64>()
+    {
         return CS_ERR_INVALID_ARG;
     }
+    // SAFETY: Caller guarantees each input/output buffer is valid and aligned for `n` f64 values.
+    let (xs, ys, zs, outs) = unsafe {
+        (
+            std::slice::from_raw_parts(block_x, n),
+            std::slice::from_raw_parts(block_y, n),
+            std::slice::from_raw_parts(block_z, n),
+            std::slice::from_raw_parts_mut(out, n),
+        )
+    };
     let b = &bank_arc.blended[id as usize];
     for i in 0..n {
-        let v = unsafe { blended_compute(b, *block_x.add(i), *block_y.add(i), *block_z.add(i)) };
-        unsafe {
-            *out.add(i) = v;
-        }
+        outs[i] = blended_compute(b, xs[i], ys[i], zs[i]);
     }
     CS_OK
 }
@@ -1620,13 +1596,15 @@ fn floor_div_12(v: i32) -> i32 {
     if rem < 0 { q.wrapping_sub(1) } else { q }
 }
 
+/// # Safety
+/// Caller must ensure `ptr` points to a readable buffer containing at least `index + 1`
+/// little-endian `u16` elements (2 bytes each).
 #[inline]
-fn load_u16_le(ptr: *const u16, index: u64) -> u16 {
+unsafe fn load_u16_le(ptr: *const u16, index: u64) -> u16 {
+    // SAFETY: Guaranteed by caller's precondition.
     unsafe {
         let p = (ptr as *const u8).add((index as usize) * 2);
-        let lo = *p as u16;
-        let hi = *p.add(1) as u16;
-        lo | (hi << 8)
+        u16::from_le_bytes([*p, *p.add(1)])
     }
 }
 
@@ -1697,21 +1675,36 @@ pub extern "C" fn cs_wg_biome_access_batch(
     if xs.is_null() || ys.is_null() || zs.is_null() || out.is_null() {
         return -1;
     }
-    let mut idx: u64 = 0;
-    while idx < n {
-        let i = idx as usize;
-        let res = unsafe {
-            biome_access_sample(
-                seed,
-                xs.add(i).read_unaligned(),
-                ys.add(i).read_unaligned(),
-                zs.add(i).read_unaligned(),
-            )
-        };
-        unsafe {
-            out.add(i).write_unaligned(res);
-        }
-        idx += 1;
+    if n == 0 {
+        return 0;
+    }
+    let Some(byte_len) = usize::try_from(n).ok().and_then(|v| v.checked_mul(4)) else {
+        return -1;
+    };
+    if byte_len > isize::MAX as usize {
+        return -1;
+    }
+    // SAFETY: Using byte slices avoids alignment assumptions on caller buffers; caller
+    // guarantees each buffer has at least `n * 4` valid bytes.
+    let (xb, yb, zb, ob) = unsafe {
+        (
+            std::slice::from_raw_parts(xs as *const u8, byte_len),
+            std::slice::from_raw_parts(ys as *const u8, byte_len),
+            std::slice::from_raw_parts(zs as *const u8, byte_len),
+            std::slice::from_raw_parts_mut(out as *mut u8, byte_len),
+        )
+    };
+    for (((xc, yc), zc), oc) in xb
+        .chunks_exact(4)
+        .zip(yb.chunks_exact(4))
+        .zip(zb.chunks_exact(4))
+        .zip(ob.chunks_exact_mut(4))
+    {
+        let x = i32::from_ne_bytes([xc[0], xc[1], xc[2], xc[3]]);
+        let y = i32::from_ne_bytes([yc[0], yc[1], yc[2], yc[3]]);
+        let z = i32::from_ne_bytes([zc[0], zc[1], zc[2], zc[3]]);
+        let res = biome_access_sample(seed, x, y, z);
+        oc.copy_from_slice(&res.to_ne_bytes());
     }
     0
 }
@@ -1755,7 +1748,9 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
                 .wrapping_add(lz)
                 .wrapping_mul(size_x)
                 .wrapping_add(lx)) as u32;
-            let p0: u32 = load_u16_le(packed_pos, pos_idx0 as u64) as u32;
+            // SAFETY: Caller guarantees `packed_pos` covers the 3D aquifer cell grid
+            // containing `(lx, ly, lz)` and `(lx + 1, ly, lz)`.
+            let p0: u32 = unsafe { load_u16_le(packed_pos, pos_idx0 as u64) } as u32;
             let dx0: i32 = (gx << 4)
                 .wrapping_add((p0 >> 8) as i32)
                 .wrapping_sub(x);
@@ -1770,7 +1765,8 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
 
             let idx1: u32 = index.wrapping_sub(2);
             let pos_idx1: u32 = pos_idx0.wrapping_add(1);
-            let p1: u32 = load_u16_le(packed_pos, pos_idx1 as u64) as u32;
+            // SAFETY: Same grid-bounds guarantee as `pos_idx0`.
+            let p1: u32 = unsafe { load_u16_le(packed_pos, pos_idx1 as u64) } as u32;
             let dx1: i32 = (gx.wrapping_add(1) << 4)
                 .wrapping_add((p1 >> 8) as i32)
                 .wrapping_sub(x);
@@ -1811,28 +1807,33 @@ pub extern "C" fn cs_wg_aquifer_refresh_dist(
         i += 1;
     }
 
-    unsafe {
-        res.write_unaligned(a);
-        res.add(1).write_unaligned(b);
-        res.add(2).write_unaligned(c);
-        res.add(3).write_unaligned(d);
-    }
+    // SAFETY: Caller guarantees `res` points to at least 4 writable `u32` elements (16 bytes).
+    let res_bytes = unsafe { std::slice::from_raw_parts_mut(res as *mut u8, 16) };
+    res_bytes[0..4].copy_from_slice(&a.to_ne_bytes());
+    res_bytes[4..8].copy_from_slice(&b.to_ne_bytes());
+    res_bytes[8..12].copy_from_slice(&c.to_ne_bytes());
+    res_bytes[12..16].copy_from_slice(&d.to_ne_bytes());
     0
 }
 
 #[inline]
-fn load_u32_native(base: *const u8, offset: usize) -> u32 {
-    unsafe { (base.add(offset) as *const u32).read_unaligned() }
+fn load_u32_native(base: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes([
+        base[offset],
+        base[offset + 1],
+        base[offset + 2],
+        base[offset + 3],
+    ])
 }
 
 #[inline]
-fn load_i16_native(base: *const u8, offset: usize) -> i16 {
-    unsafe { (base.add(offset) as *const i16).read_unaligned() }
+fn load_i16_native(base: &[u8], offset: usize) -> i16 {
+    i16::from_ne_bytes([base[offset], base[offset + 1]])
 }
 
 #[inline]
 fn biome_node_dist(
-    base: *const u8,
+    base: &[u8],
     node_index: u32,
     p: &[i64; 7],
 ) -> u64 {
@@ -1874,6 +1875,14 @@ pub extern "C" fn cs_wg_biome_search_tree_calc_args(
     if nodes.is_null() || nodes_c <= 1 || tree_depth == 0 {
         return 0;
     }
+    let Some(total_bytes) = (nodes_c as usize).checked_mul(32) else {
+        return 0;
+    };
+    if total_bytes > isize::MAX as usize {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `nodes` points to `nodes_c` 32-byte node records.
+    let nodes = unsafe { std::slice::from_raw_parts(nodes, total_bytes) };
     let max_depth: usize = if tree_depth > 64 { 64 } else { tree_depth as usize };
     let root_state: u32 = load_u32_native(nodes, 32);
     if (root_state & 0x8000_0000) == 0 {
@@ -1939,4 +1948,152 @@ pub extern "C" fn cs_wg_biome_search_tree_calc_args(
         }
     }
     load_u32_native(nodes, (best_node as usize) * 32) & 0x3FFF_FFFF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_bank_blob() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&BANK_MAGIC.to_le_bytes());
+        b.extend_from_slice(&BANK_VERSION.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // improved
+        b.extend_from_slice(&0u32.to_le_bytes()); // perlin
+        b.extend_from_slice(&0u32.to_le_bytes()); // normal
+        b.extend_from_slice(&0u32.to_le_bytes()); // blended
+        b
+    }
+
+    #[test]
+    fn slice_eval_with_unaligned_scratch_and_flat_cache() {
+        let bank_blob = empty_bank_blob();
+        let bank = cs_noise_bank_create(bank_blob.as_ptr(), bank_blob.len());
+        assert_ne!(bank, 0);
+
+        // Program:
+        // node 0: CONST 2.5
+        // node 1: FLAT_CACHE idx=0
+        // node 2: Y_CLAMPED_GRADIENT fromY=0, toY=10, fromVal=0.0, toVal=10.0
+        // node 3: ADD(node 1, node 2)
+        // node 4: MUL(node 0, node 3)
+        let mut prog_blob = Vec::new();
+        prog_blob.extend_from_slice(&PROGRAM_MAGIC.to_le_bytes());
+        prog_blob.extend_from_slice(&PROGRAM_VERSION.to_le_bytes());
+        prog_blob.extend_from_slice(&5u32.to_le_bytes()); // node_count
+        prog_blob.extend_from_slice(&4u32.to_le_bytes()); // output
+        // node 0
+        prog_blob.push(OP_CONST);
+        prog_blob.extend_from_slice(&2.5f64.to_le_bytes());
+        // node 1
+        prog_blob.push(OP_FLAT_CACHE);
+        prog_blob.extend_from_slice(&0u32.to_le_bytes());
+        // node 2
+        prog_blob.push(OP_Y_CLAMPED_GRADIENT);
+        prog_blob.extend_from_slice(&0i32.to_le_bytes());
+        prog_blob.extend_from_slice(&10i32.to_le_bytes());
+        prog_blob.extend_from_slice(&0.0f64.to_le_bytes());
+        prog_blob.extend_from_slice(&10.0f64.to_le_bytes());
+        // node 3
+        prog_blob.push(OP_ADD);
+        prog_blob.extend_from_slice(&1u32.to_le_bytes());
+        prog_blob.extend_from_slice(&2u32.to_le_bytes());
+        // node 4
+        prog_blob.push(OP_MUL);
+        prog_blob.extend_from_slice(&0u32.to_le_bytes());
+        prog_blob.extend_from_slice(&3u32.to_le_bytes());
+
+        let prog = cs_wg_program_create(prog_blob.as_ptr(), prog_blob.len());
+        assert_ne!(prog, 0);
+
+        let scratch_len = cs_wg_program_scratch_bytes(prog);
+        assert!(scratch_len >= 5 * 16 + 8);
+        // Deliberately pass a 1-byte-unaligned scratch pointer to exercise alignment padding
+        let mut scratch_backing = vec![0u8; scratch_len + 1];
+        let flat_caches = [1.0f64, 3.0, 5.0, 7.0]; // 2x2 flat cache
+        let mut out = [0.0f64; 3];
+
+        // block_x=4 -> quart_x=1, block_z=4 -> quart_z=1, first_noise=0 -> idx = 1*2 + 1 = 3 -> 7.0
+        let rc = cs_wg_slice_eval(
+            bank,
+            prog,
+            flat_caches.as_ptr(),
+            1,
+            2,
+            0,
+            0,
+            4,
+            4,
+            0,
+            5,
+            out.as_mut_ptr(),
+            3,
+            scratch_backing[1..].as_mut_ptr(),
+            scratch_len,
+        );
+        assert_eq!(rc, CS_OK);
+        // y=0 -> 2.5 * (7 + 0) = 17.5; y=5 -> 2.5 * (7 + 5) = 30.0; y=10 -> 2.5 * (7 + 10) = 42.5
+        assert_eq!(out, [17.5, 30.0, 42.5]);
+
+        cs_wg_program_destroy(prog);
+        cs_noise_bank_destroy(bank);
+    }
+
+    #[test]
+    fn biome_access_batch_matches_single() {
+        let seed = 0x1234_5678_9ABC_DEF0i64;
+        let xs = [0i32, -5, 17, 1024];
+        let ys = [64i32, -32, 128, 0];
+        let zs = [0i32, 99, -400, 77];
+        let mut out = [0u32; 4];
+        let rc = cs_wg_biome_access_batch(
+            seed,
+            xs.as_ptr(),
+            ys.as_ptr(),
+            zs.as_ptr(),
+            out.as_mut_ptr(),
+            4,
+        );
+        assert_eq!(rc, 0);
+        for i in 0..4 {
+            assert_eq!(out[i], cs_wg_biome_access_sample(seed, xs[i], ys[i], zs[i]));
+        }
+    }
+
+    #[test]
+    fn biome_search_tree_picks_closer_leaf() {
+        // 5 records of 32 bytes:
+        // 0: unused
+        // 1: root (branch, bit 31 set)
+        // 2: root children list -> [3, 4, 0, ...]
+        // 3: leaf with biome_id=10, bounds [0..10] on all 7 axes
+        // 4: leaf with biome_id=20, bounds [100..110] on all 7 axes
+        let mut nodes = vec![0u8; 5 * 32];
+        // node 1: branch
+        nodes[32..36].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+        // node 2: child pointers at offset 4 and 8
+        nodes[64 + 4..64 + 8].copy_from_slice(&3u32.to_ne_bytes());
+        nodes[64 + 8..64 + 12].copy_from_slice(&4u32.to_ne_bytes());
+        // node 3: leaf id 10, max=10, min=0
+        nodes[96..100].copy_from_slice(&10u32.to_ne_bytes());
+        for i in 0..7 {
+            nodes[96 + 4 + i * 2..96 + 6 + i * 2].copy_from_slice(&10i16.to_ne_bytes());
+            nodes[96 + 18 + i * 2..96 + 20 + i * 2].copy_from_slice(&0i16.to_ne_bytes());
+        }
+        // node 4: leaf id 20, max=110, min=100
+        nodes[128..132].copy_from_slice(&20u32.to_ne_bytes());
+        for i in 0..7 {
+            nodes[128 + 4 + i * 2..128 + 6 + i * 2].copy_from_slice(&110i16.to_ne_bytes());
+            nodes[128 + 18 + i * 2..128 + 20 + i * 2].copy_from_slice(&100i16.to_ne_bytes());
+        }
+
+        assert_eq!(
+            cs_wg_biome_search_tree_calc_args(nodes.as_ptr(), 5, 4, 5, 5, 5, 5, 5, 5, 5),
+            10
+        );
+        assert_eq!(
+            cs_wg_biome_search_tree_calc_args(nodes.as_ptr(), 5, 4, 105, 105, 105, 105, 105, 105, 105),
+            20
+        );
+    }
 }

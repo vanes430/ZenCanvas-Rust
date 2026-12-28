@@ -73,10 +73,10 @@ CS_EXPORT int cs_region_has(uint64_t handle, int32_t x, int32_t z);
 CS_EXPORT int cs_region_exists(uint64_t handle, int32_t x, int32_t z);
 CS_EXPORT int cs_region_flush(uint64_t handle);
 /*
- * Recover a slot left TAKEN by a trapped scoped lease. MUST be called on the same native
- * thread that observed the trap, before returning the error to callers. Publishes a poison
- * IDLE state (or retires it when retire != 0) so other threads can close/retire it later.
- * Returns CS_OK if the handle was TAKEN and recovered, CS_ERR_INVALID_ARG otherwise.
+ * Recover or retire a region handle after a caught native panic/trap.
+ * When `retire != 0`, removes the handle from the live table and closes the underlying
+ * region. When `retire == 0`, checks whether the handle is still live.
+ * Returns CS_OK if the handle existed (and was retired if requested), CS_ERR_INVALID_ARG otherwise.
  */
 CS_EXPORT int cs_region_recover(uint64_t handle, int retire);
 
