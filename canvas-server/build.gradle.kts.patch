@@ -117,7 +117,6 @@
 +    val outputDir = nativeStreamDir.get().asFile
 +    outputs.dir(outputDir)
 +    inputs.dir(rootProject.file("native/src"))
-+    inputs.dir(rootProject.file("native/include"))
 +    inputs.file(rootProject.file("native/Cargo.toml"))
 +    inputs.file(rootProject.file("native/Cargo.lock"))
 +    inputs.file(rootProject.file("native/build.sh"))

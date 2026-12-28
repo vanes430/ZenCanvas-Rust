@@ -11,7 +11,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 
 /**
- * Self-contained Panama FFM bindings for {@code canvas_stream_abi.h} ({@code libcanvas_stream}).
+ * Self-contained Panama FFM bindings for the {@code libcanvas_stream} native stream ABI.
  *
  * <p>{@link Linker.Option#critical(boolean)} is enabled only for short, pure-memory entry points
  * with no I/O, native allocation, locking, or callbacks: the NBT codec and DivineMC worldgen math
