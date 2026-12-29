@@ -366,8 +366,8 @@ public class GlobalConfiguration extends Part {
         // ZenCanvas-Rust native region tuning (applied to the process env before the
         // first region open; real env vars take precedence). Mirrors the defaults and
         // clamps in the Rust native library.
-        public int zstdLevel = 1;
-        public int zstdWindowLog = 18;
+        public int zstdLevel = -1;
+        public int zstdWindowLog = 17;
         public int cacheBytes = 1_048_576;
         public int swpFlushBytes = 4_194_304;
     }

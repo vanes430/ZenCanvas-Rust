@@ -63,8 +63,8 @@ public final class NativeStreamLibrary {
         if (applied != null) {
             return applied;
         }
-        return "zstdLevel=" + clampedEnv("CANVAS_REGION_ZSTD_LEVEL", 1, -5, 9)
-            + " zstdWindowLog=" + clampedEnv("CANVAS_REGION_ZSTD_WINDOW_LOG", 18, 15, 20)
+        return "zstdLevel=" + clampedEnv("CANVAS_REGION_ZSTD_LEVEL", -1, -5, 9)
+            + " zstdWindowLog=" + clampedEnv("CANVAS_REGION_ZSTD_WINDOW_LOG", 17, 15, 20)
             + " cacheBytes=" + clampedEnv("CANVAS_REGION_CACHE_BYTES", 1_048_576, 0, 16_777_216)
             + " swpFlushBytes=" + clampedEnv("CANVAS_REGION_SWP_FLUSH_BYTES", 4_194_304, 0, 268_435_456);
     }

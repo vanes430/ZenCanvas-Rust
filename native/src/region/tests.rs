@@ -137,8 +137,8 @@
         assert_eq!(parse_clamped_i64(Some("99999999".into()), 2_097_152, 0, 16_777_216), 16_777_216);
         assert_eq!(parse_clamped_i64(Some("-1".into()), 2_097_152, 0, 16_777_216), 0);
         // Defaults (no env override in test process): balanced profile.
-        assert_eq!(zstd_level(), 1);
-        assert_eq!(zstd_window_log(), 18);
+        assert_eq!(zstd_level(), -1);
+        assert_eq!(zstd_window_log(), 17);
         assert_eq!(region_cache_bytes(), 1_048_576);
         assert_eq!(swp_flush_bytes(), 4_194_304);
     }

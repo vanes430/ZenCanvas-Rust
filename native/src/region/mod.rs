@@ -57,16 +57,16 @@ fn env_clamped_i64(name: &str, default: i64, min: i64, max: i64) -> i64 {
     parse_clamped_i64(std::env::var(name).ok(), default, min, max)
 }
 
-/// Zstd compression level (`CANVAS_REGION_ZSTD_LEVEL`, default 1, clamp -5..=9).
+/// Zstd compression level (`CANVAS_REGION_ZSTD_LEVEL`, default -1, clamp -5..=9).
 pub(crate) fn zstd_level() -> i32 {
     static VALUE: OnceLock<i32> = OnceLock::new();
-    *VALUE.get_or_init(|| env_clamped_i64("CANVAS_REGION_ZSTD_LEVEL", 1, -5, 9) as i32)
+    *VALUE.get_or_init(|| env_clamped_i64("CANVAS_REGION_ZSTD_LEVEL", -1, -5, 9) as i32)
 }
 
-/// Zstd window log (`CANVAS_REGION_ZSTD_WINDOW_LOG`, default 18, clamp 15..=20).
+/// Zstd window log (`CANVAS_REGION_ZSTD_WINDOW_LOG`, default 17, clamp 15..=20).
 pub(crate) fn zstd_window_log() -> i32 {
     static VALUE: OnceLock<i32> = OnceLock::new();
-    *VALUE.get_or_init(|| env_clamped_i64("CANVAS_REGION_ZSTD_WINDOW_LOG", 18, 15, 20) as i32)
+    *VALUE.get_or_init(|| env_clamped_i64("CANVAS_REGION_ZSTD_WINDOW_LOG", 17, 15, 20) as i32)
 }
 
 /// Per-region uncompressed bucket cache cap in bytes
